@@ -1,0 +1,32 @@
+name: lint
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+
+      - name: Syntax-check every userscript
+        run: |
+          shopt -s nullglob
+          files=(scripts/*.user.js)
+          [ ${#files[@]} -gt 0 ] || { echo "no scripts yet"; exit 0; }
+          for f in "${files[@]}"; do echo "node --check $f"; node --check "$f"; done
+
+      - name: Manifest and README table are up to date
+        run: |
+          python3 tools/gen_index.py --write
+          python3 tools/gen_index.py --strict
+          git diff --exit-code -- scripts/index.json README.md \
+            || { echo "::error::gen_index.py output is stale — run tools/gen_index.py --write and commit"; exit 1; }

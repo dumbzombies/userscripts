@@ -1,0 +1,4 @@
+# userscripts are meant to be read and installed straight from the raw URL — keep LF endings
+*.user.js text eol=lf
+*.json    text eol=lf
+*.py      text eol=lf
