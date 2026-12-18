@@ -76,3 +76,32 @@ with `page.addInitScript`, so it always tests the shipped file. Sample file ids 
 in the script because a file host's pages rot; when a row starts failing with `404` /
 `no such file`, replace the id with a fresh one from the site's own listing page before
 concluding the provider broke.
+
+## Rekonise: instant unlock
+
+MEASURED against live `api.rekonise.com` on public links `token-generator-ecsrj` (1 step) and
+`token-gen-p1hck` / `token-grab-vsgpt` (2 steps):
+
+| claim | result |
+|---|---|
+| token shape | one base64url blob, **0 dots**, decoding to `{"slug":…,"issuedAt":…,"expiresAt":…}.<64 hex>` |
+| server gate | **`4n+5` seconds exactly** — n=1: 403 at 6s, 200 at 9s. n=2: 403 at 10s, 200 at 13s |
+| watch-video steps (type 8) | **same `4n+5` gate** — no extra server wait |
+| a 403 "Unable to unlock" | too-early, not a failure; body has no retry-after |
+| token reuse / aging | unlocks repeatedly and still answers 200 well past `issuedAt`; garbage token 403, no token 400 |
+| unlock body shapes | `{url}` for link/file; `{snippet:{content}}` for text |
+
+Bug found and fixed while verifying: the script's JWT fallback was **dead code**. `atob()`
+throws `InvalidCharacterError` on a dot-bearing token, and that `catch` returned `null`
+*before* the per-segment branch was reached. The shape is now decided from the token, before
+any decode.
+
+Bug found and fixed: the SPA route hook missed `pushState`. An Angular navigation left the
+**first link's "Unlocked" result** on screen with `STATE.slug` still pointing at it — a lock
+claiming unlocked for a link you are not on. Verified, then fixed by wrapping
+`pushState`/`replaceState`.
+
+Bug found and fixed: `window.open` from the unlock timer is popup-blocked. Measured —
+`window.open()` returned `null` and no popup opened. Delivery is now a click (a real
+gesture), which Chrome permits; the destination is a real link in the bar and on the CTA.
+

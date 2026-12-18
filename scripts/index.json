@@ -1,5 +1,5 @@
 {
-  "count": 2,
+  "count": 3,
   "scripts": [
     {
       "name": "CF Workers AI key minter (key manager)",
@@ -49,6 +49,27 @@
       "updateURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js",
       "sha256": "236720cc3d0b7bd128a501192150cf60fc0d6d77495278704289b2ee7487fd30",
       "bytes": 58945
+    },
+    {
+      "name": "Rekonise Instant Unlock",
+      "version": "1.0.1",
+      "description": "Skips the follow/subscribe/wait theatre on rekonise.com link pages and delivers the destination as soon as the server's time gate allows (it cannot be skipped \u2014 it is server-side).",
+      "author": "datamine",
+      "namespace": "https://rekonise.com",
+      "match": [
+        "https://rekonise.com/*",
+        "https://*.rekonise.com/*"
+      ],
+      "grant": [
+        "none"
+      ],
+      "require": [],
+      "file": "rekonise-instant-unlock.user.js",
+      "install": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/rekonise-instant-unlock.user.js",
+      "downloadURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/rekonise-instant-unlock.user.js",
+      "updateURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/rekonise-instant-unlock.user.js",
+      "sha256": "aa2c47523aebbdc0606160623e7a826cc139c7bfc195a6bfcfb5c83ebf374ff9",
+      "bytes": 20451
     }
   ]
 }
