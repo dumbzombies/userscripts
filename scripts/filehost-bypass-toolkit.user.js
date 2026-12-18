@@ -1,0 +1,1139 @@
+// ==UserScript==
+// @name         Filehost Bypass Toolkit
+// @namespace    https://github.com/dumbzombies/userscripts
+// @version      1.0.0
+// @description  One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Add a new host by pushing one object into PROVIDERS.
+// @author       datamine
+// @match        https://liteapks.com/*
+// @match        https://zdrive.to/*
+// @match        https://*.zincdrive.com/*
+// @match        https://apkcube.com/*
+// @match        https://www.apkcube.com/*
+// @match        https://uploadrar.com/*
+// @match        https://www.uploadrar.com/*
+// @run-at       document-start
+// @grant        none
+// @noframes
+// @downloadURL  https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js
+// @updateURL    https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js
+// ==/UserScript==
+
+/*
+ * ============================================================================
+ *  WHAT THIS IS
+ * ============================================================================
+ *  A single userscript holding one bypass per file host. Each host is a small
+ *  provider object in PROVIDERS (bottom of file): {id, name, match, start,
+ *  ready, click}. Adding a host = adding one object; nothing else changes.
+ *
+ *  Every endpoint below was measured against the live site, not guessed. Where
+ *  a measurement says "cannot", the provider says so instead of pretending.
+ *
+ *  liteapks.com       /<slug>.html  -> /download/<slug>-<id>       (landing)
+ *                     -> /download/<slug>-<id>/<n>                  (ad shell)
+ *      #download[data-link] = base64(direct CDN url). The worker host
+ *      (download.liteapks.dev) 403s unless the url carries
+ *      ?token=btoa(btoa(unixNow+N)) AND the request has a liteapks.com
+ *      Referer. No signature, no per-file binding, no rate limit.
+ *      MEASURED: no token -> 403; single-b64 token -> 403; expired ts -> 403;
+ *      double-b64 future ts + any liteapks referer -> 206. Skipped entirely.
+ *
+ *  zdrive.to          /{id}                         (ad shell, 4.9 KB)
+ *                     POST /{id}                    (_token,blocked,referer,ec)
+ *                     -> gateway page carrying <script id="zd-gateway-config">
+ *                     POST /{id}/gateway/proceed    {"altcha": b64(pow)}
+ *                     -> {"redirect_url":"/{id}/file"}
+ *                     GET  /{id}/file               (_dlt + csrf)
+ *                     POST /{id}/file  p=down_2     (no timer; down_1 skipped)
+ *                     POST /{id}/file/generate      {"_dlt"} -> download_link
+ *                     -> 302 s1.zincdrive.com signed url
+ *      MEASURED: proceed without an Altcha solution -> 419/403; the Altcha
+ *      proof is sha256(salt + number) == challenge, brute-forceable under
+ *      maxnumber (50 000) in <1 s. down_1 never sent, no 40 s wait, generate
+ *      answers immediately. Full 1.35 MB file fetched 200 end to end.
+ *
+ *  apkcube.com        /<slug>/<package>/download
+ *      POST /api/apps/<pkg>/download-token  -> {token, hold:{…}}
+ *      POST /api/downloads/request          -> {url: files.apkcf.com/f/<sig>?e=}
+ *      The only server-side proof is Turnstile, verified inside
+ *      /api/downloads/request: MEASURED valid pageToken + no captchaToken ->
+ *      403 FIREWALL_BLOCKED. So this provider runs its OWN invisible Turnstile
+ *      widget and sends that token; what it skips is the 15 s AdblockWait, the
+ *      hold-to-verify slider, the sha256 proof-of-work and the click tracking.
+ *      A minted url lives ~30 min and its path IS the signature (one mutated
+ *      character -> 403), so it is minted, never cached across days.
+ *
+ *  uploadrar.com      /<fileid>[/<name>.html]
+ *      POST /<fileid>  op=download2&id&rand&referer&method_free=Free Download
+ *      -> "File Download Link Generated" page carrying
+ *          https://fsNN.uploadrar.com:183/d/<sig>/<name>
+ *      MEASURED: works with a COLD cookie jar (no prior page load, no
+ *      op=download1, no countdown), and the link answers 200 with the real
+ *      Content-Length. IP-bound, valid 24 h, so it is never cached.
+ *
+ *  Implied contract for every provider: resolve() returns a URL string; the
+ *  driver navigates with location.assign(url) — never window.open, which
+ *  userscript managers and popup heuristics treat inconsistently.
+ * ============================================================================
+ */
+
+(function () {
+  'use strict';
+
+  /* ==========================================================================
+   * Shared core
+   * ========================================================================== */
+
+  const CFG = {
+    debug: false,
+    /** auto-jump when the script resolves a link, instead of only lighting up the button */
+    auto: true,
+    /** toast feedback */
+    toast: true,
+  };
+
+  const log = (...a) => CFG.debug && console.log('%c[fbt]', 'color:#0b7a4b;font-weight:600', ...a);
+
+  /* ---- typing helpers ---------------------------------------------------- */
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /** UTF-8-safe base64 encode (btoa alone throws on non-latin1). */
+  function b64encode(str) {
+    const bytes = new TextEncoder().encode(String(str));
+    let bin = '';
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin);
+  }
+
+  function b64decode(b64) {
+    const bin = atob(String(b64));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+
+  function isHttpUrl(s) {
+    return typeof s === 'string' && /^https?:\/\//i.test(s);
+  }
+
+  async function fetchText(url, opts) {
+    const res = await fetch(url, Object.assign({
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { Accept: 'text/html' },
+    }, opts || {}));
+    return { res, status: res.status, url: res.url, text: await res.text() };
+  }
+
+  function parseHtml(html, base) {
+    return new DOMParser().parseFromString(html, 'text/html', base ? { url: base } : undefined);
+  }
+
+  /**
+   * ZincDrive ships its download forms inside `<template id="<random>">` nodes
+   * (the site clones them in). querySelector never descends into template
+   * content, so every selector that must see those forms goes through here.
+   */
+  function queryDeep(doc, selector) {
+    const direct = doc.querySelector(selector);
+    if (direct) return direct;
+    for (const t of doc.querySelectorAll('template')) {
+      const hit = t.content && t.content.querySelector(selector);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function queryAllDeep(doc, selector) {
+    const out = Array.from(doc.querySelectorAll(selector));
+    for (const t of doc.querySelectorAll('template')) {
+      if (!t.content) continue;
+      out.push(...t.content.querySelectorAll(selector));
+    }
+    return out;
+  }
+
+  /** sha256 hex, WebCrypto; falls back to a tiny synchronous implementation. */
+  const sha256hex = (() => {
+    const K = new Uint32Array([
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]);
+
+    function sync(msg) {
+      const bytes = new TextEncoder().encode(String(msg));
+      const l = bytes.length;
+      const withPad = new Uint8Array((((l + 8) >> 6) + 1) << 6);
+      withPad.set(bytes);
+      withPad[l] = 0x80;
+      const dv = new DataView(withPad.buffer);
+      dv.setUint32(withPad.length - 4, (l << 3) >>> 0);
+      dv.setUint32(withPad.length - 8, Math.floor(l / 536870912));
+
+      const H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+      const W = new Uint32Array(64);
+      const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+      for (let off = 0; off < withPad.length; off += 64) {
+        for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4);
+        for (let i = 16; i < 64; i++) {
+          const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
+          const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+          W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+        }
+        let [a, b, c, d, e, f, g, h] = H;
+        for (let i = 0; i < 64; i++) {
+          const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+          const ch = (e & f) ^ (~e & g);
+          const t1 = (h + S1 + ch + K[i] + W[i]) >>> 0;
+          const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+          const maj = (a & b) ^ (a & c) ^ (b & c);
+          const t2 = (S0 + maj) >>> 0;
+          h = g; g = f; f = e; e = (d + t1) >>> 0;
+          d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+        }
+        H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0;
+        H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+        H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0;
+        H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+      }
+      return Array.from(H, (x) => x.toString(16).padStart(8, '0')).join('');
+    }
+
+    return async function sha256hex(msg) {
+      const subtle = (globalThis.crypto && globalThis.crypto.subtle) || null;
+      if (!subtle) return sync(msg);
+      try {
+        const buf = await subtle.digest('SHA-256', new TextEncoder().encode(String(msg)));
+        return Array.from(new Uint8Array(buf), (x) => x.toString(16).padStart(2, '0')).join('');
+      } catch (_) {
+        return sync(msg);
+      }
+    };
+  })();
+
+  /* ---- session cache (per-tab, survives navigation in-tab) --------------- */
+
+  const cache = {
+    get(key, ttlMs) {
+      try {
+        const v = JSON.parse(sessionStorage.getItem('fbt:' + key) || 'null');
+        if (v && typeof v.u === 'string' && Date.now() - v.t < (ttlMs || 0)) return v.u;
+      } catch (_) { /* storage blocked */ }
+      return null;
+    },
+    set(key, url) {
+      try { sessionStorage.setItem('fbt:' + key, JSON.stringify({ u: url, t: Date.now() })); } catch (_) {}
+    },
+  };
+
+  /** Collapses concurrent resolves of the same key into one request. */
+  const inflight = new Map();
+  function once(key, fn) {
+    if (inflight.has(key)) return inflight.get(key);
+    const p = Promise.resolve().then(fn).finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  }
+
+  /* ---- UI ---------------------------------------------------------------- */
+
+  function toast(msg, kind) {
+    if (!CFG.toast || typeof document === 'undefined') return;
+    const paint = () => {
+      let el = document.getElementById('fbt-toast');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'fbt-toast';
+        el.style.cssText = [
+          'position:fixed', 'z-index:2147483647', 'left:50%', 'bottom:24px',
+          'transform:translateX(-50%)', 'padding:9px 15px', 'border-radius:999px',
+          'font:600 13px/1.4 system-ui,sans-serif', 'color:#fff', 'pointer-events:none',
+          'box-shadow:0 6px 24px rgba(0,0,0,.28)', 'transition:opacity .22s', 'opacity:0',
+          'max-width:88vw', 'text-align:center',
+        ].join(';');
+        (document.body || document.documentElement).appendChild(el);
+      }
+      el.textContent = msg;
+      el.style.background = kind === 'err' ? '#b91c1c' : kind === 'ok' ? '#15803d' : '#111827';
+      el.style.opacity = '1';
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => { el.style.opacity = '0'; }, kind === 'err' ? 4500 : 2400);
+    };
+    if (document.body) paint();
+    else document.addEventListener('DOMContentLoaded', paint, { once: true });
+  }
+
+  /* ---- driver ------------------------------------------------------------ */
+
+  /** @type {Array<Provider>} */
+  const PROVIDERS = [];
+
+  /**
+   * @typedef {object} Provider
+   * @property {string} id
+   * @property {string} name
+   * @property {RegExp} match      tested against location.hostname
+   * @property {(ctx) => void}  [start]  document-start (no body yet)
+   * @property {(ctx) => any}   [ready]  DOM ready; return true when handled
+   * @property {(e, ctx) => boolean} [click] capture-phase click; true = consumed
+   */
+
+  function registerProvider(p) {
+    if (!p || !p.id || !(p.match instanceof RegExp)) {
+      console.warn('[fbt] provider rejected:', p && p.id);
+      return;
+    }
+    PROVIDERS.push(p);
+  }
+
+  function activeProviders() {
+    const host = location.hostname;
+    return PROVIDERS.filter((p) => p.match.test(host));
+  }
+
+  /**
+   * Navigation is deliberately location.assign: managers and popup blockers
+   * treat window.open inconsistently, and the CDN check needs the referer that
+   * a normal navigation carries.
+   */
+  function go(url) {
+    location.assign(url);
+  }
+
+  /** Shared "resolve then navigate, or report" flow for a button. */
+  async function drive(resolve, label) {
+    try {
+      toast('Resolving direct link…');
+      const url = await resolve();
+      if (!isHttpUrl(url)) throw new Error('resolver returned no url');
+      toast('Direct file → ' + decodeURIComponent(url.split('/').pop().split('?')[0]).slice(0, 44), 'ok');
+      go(url);
+      return url;
+    } catch (err) {
+      toast((label || 'Direct link') + ' failed (' + (err && err.message ? err.message : err) + ')', 'err');
+      log('drive error', err);
+      return null;
+    }
+  }
+
+  const ctx = { CFG, log, toast, sleep, b64encode, b64decode, isHttpUrl, fetchText, parseHtml, queryDeep, queryAllDeep, sha256hex, cache, once, go, drive };
+
+  /* ==========================================================================
+   * Provider: liteapks.com
+   * ========================================================================== */
+
+  const LiteApks = (() => {
+    const FILE_HOSTS = ['download.liteapks.dev', 'download-old.liteapks.dev'];
+    const TTL_S = 3 * 3600;           // site mints +3 h; the worker only wants ts > now
+    const CACHE_TTL = 30 * 60 * 1000;
+    const INTERSTITIAL = /^\/download\/[a-z0-9][a-z0-9-]*-\d+\/\d+\/?$/i;
+    const POST_PATH = /^\/download\/([a-z0-9][a-z0-9-]*-\d+)\/?$/i;
+
+    /** btoa(btoa(unix + 3h)) — the only thing the worker checks. */
+    function mintToken() {
+      return b64encode(b64encode(String(Math.floor(Date.now() / 1000) + TTL_S)));
+    }
+
+    function sign(rawUrl) {
+      const u = new URL(rawUrl, location.href);
+      u.hash = '';
+      u.searchParams.delete('token');
+      u.searchParams.set('token', mintToken());
+      return u.href;
+    }
+
+    function isFileHost(u) {
+      try { return FILE_HOSTS.includes(new URL(u, location.href).hostname); } catch (_) { return false; }
+    }
+
+    /** postUrl: origin + /download/<slug>-<id>; index: which version row. */
+    async function resolve(postUrl, index) {
+      const n = Number(index) || 1;
+      const key = 'lite:' + postUrl + '#' + n;
+      const hit = cache.get(key, CACHE_TTL);
+      if (hit) return hit;
+
+      return once(key, async () => {
+        const pageUrl = postUrl.replace(/\/+$/, '') + '/' + n;
+        const { status, text } = await fetchText(pageUrl);
+        if (status !== 200) throw new Error('interstitial HTTP ' + status);
+
+        const doc = parseHtml(text, pageUrl);
+        const box = doc.getElementById('download');
+        if (!box) throw new Error('no #download container');
+        const b64 = box.getAttribute('data-link');
+        if (!b64) throw new Error('no data-link');
+
+        let direct = b64decode(b64);
+        if (!isHttpUrl(direct)) throw new Error('data-link is not a url');
+
+        const url = isFileHost(direct) ? sign(direct) : direct;
+        cache.set(key, url);
+        return url;
+      });
+    }
+
+    function postUrlOf(a) {
+      try {
+        const u = new URL(a.getAttribute('href'), location.href);
+        if (u.hostname !== location.hostname) return null;
+        const m = u.pathname.match(POST_PATH);
+        return m ? u.origin + '/download/' + m[1] : null;
+      } catch (_) { return null; }
+    }
+
+    function indexOfItem(a) {
+      const m = (a.getAttribute('href') || '').match(/\/download\/[^/]+\/(\d+)\/?$/);
+      return m ? Number(m[1]) : 1;
+    }
+
+    /** The interstitial: light up the site's own button, then jump. */
+    async function handleInterstitial() {
+      const box = document.getElementById('download');
+      if (!box) return false;
+      const b64 = box.getAttribute('data-link');
+      if (!b64) return false;
+
+      let direct;
+      try { direct = b64decode(b64); } catch (_) { return false; }
+      if (!isHttpUrl(direct)) return false;
+
+      const signed = isFileHost(direct) ? sign(direct) : direct;
+      const m = location.pathname.match(/\/download\/([a-z0-9][a-z0-9-]*-\d+)\//i);
+      if (m) cache.set('lite:' + location.origin + '/download/' + m[1] + '#' + (Number(box.dataset.fileIndex) || 1), signed);
+
+      const btn = document.getElementById('download-loaded-link');
+      if (btn) {
+        btn.setAttribute('href', signed);
+        btn.classList.remove('pointer-events-none', 'opacity-50');
+      }
+      const loading = document.getElementById('download-loading');
+      const loaded = document.getElementById('download-loaded');
+      if (loading && loaded) {
+        loading.style.display = 'none';
+        loaded.classList.remove('hidden');
+        loaded.style.opacity = '1';
+      }
+
+      if (CFG.auto) { go(signed); return true; }
+      toast('Direct link cached — click the download button', 'ok');
+      return false;
+    }
+
+    return {
+      id: 'liteapks',
+      name: 'liteapks',
+      match: /(^|\.)liteapks\.com$/,
+      resolve,
+      sign,
+      mintToken,
+      postUrlOf,
+      isFileHost,
+      handleInterstitial,
+      INTERSTITIAL,
+
+      ready() {
+        if (INTERSTITIAL.test(location.pathname)) handleInterstitial();
+      },
+
+      click(e) {
+        const a = e.target.closest && e.target.closest('a.btn-install, a.app-cta a, a.dl-item');
+        if (!a) return false;
+        const href = a.getAttribute('href') || '';
+
+        // A row that already points at the file worker: sign in place.
+        if (isFileHost(href)) {
+          if (!/\btoken=/.test(href)) a.setAttribute('href', sign(href));
+          return false;
+        }
+
+        if (a.classList.contains('dl-item') && /\/download\/[^/]+\/\d+\/?$/.test(href)) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          const post = location.origin + href.replace(/\/\d+\/?$/, '');
+          drive(() => resolve(post, indexOfItem(a)), 'Direct link');
+          return true;
+        }
+
+        const post = postUrlOf(a);
+        if (post) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          drive(() => resolve(post, 1), 'Direct link');
+          return true;
+        }
+        return false;
+      },
+
+      hover(e) {
+        const a = e.target.closest && e.target.closest('a.btn-install, a.dl-item');
+        if (!a) return;
+        const post = postUrlOf(a);
+        if (post) { resolve(post, 1).catch(() => {}); return; }
+        const href = a.getAttribute('href') || '';
+        if (a.classList.contains('dl-item') && /\/download\/[^/]+\/\d+\/?$/.test(href)) {
+          resolve(location.origin + href.replace(/\/\d+\/?$/, ''), indexOfItem(a)).catch(() => {});
+        }
+      },
+    };
+  })();
+
+  /* ==========================================================================
+   * Provider: ZincDrive (zdrive.to unknown links + *.zincdrive.com)
+   * ========================================================================== */
+
+  const ZincDrive = (() => {
+    const ID_RE = /^\/([A-Za-z0-9_-]{6,})(?:\/|$)/;
+    const CACHE_TTL = 15 * 60 * 1000;
+
+    function idFromPath() {
+      const m = location.pathname.match(ID_RE);
+      return m ? m[1] : null;
+    }
+
+    const csrfMeta = (doc) => {
+      const el = (doc || document).querySelector('meta[name="csrf-token"]');
+      return el ? el.getAttribute('content') : null;
+    };
+
+    /**
+     * Altcha proof-of-work. MEASURED contract:
+     *   sha256(salt + number) === challenge,  number < maxnumber (50 000)
+     * The solution is base64(JSON{algorithm, challenge, number, salt, signature,
+     * took}) and goes to /gateway/proceed. `signature` is passed through
+     * untouched — the server checks it, we only supply the number.
+     */
+    async function solveAltcha(cfg) {
+      if (!cfg || cfg.algorithm !== 'SHA-256') throw new Error('unsupported altcha algorithm');
+      const salt = String(cfg.salt || '');
+      const challenge = String(cfg.challenge || '');
+      const max = Number(cfg.maxnumber) || 100000;
+      const t0 = Date.now();
+
+      for (let n = 0; n <= max; n++) {
+        if ((await sha256hex(salt + n)) === challenge) {
+          return b64encode(JSON.stringify({
+            algorithm: 'SHA-256',
+            challenge,
+            number: n,
+            salt,
+            signature: String(cfg.signature || ''),
+            took: Date.now() - t0,
+          }));
+        }
+        if (n % 1500 === 0) await sleep(0);   // keep the tab responsive
+      }
+      throw new Error('altcha unsolved in ' + max);
+    }
+
+    /**
+     * MEASURED: the first /{id} response is an ad-check shell (zdForm + csrf
+     * meta, ~4.9 KB) whose own JS POSTs the form. Without that POST the gateway
+     * never renders, so the provider performs it itself when the config is
+     * absent — no dependency on the page's obfuscated script.
+     */
+    async function gatewayHtml(id) {
+      const shell = await fetchText('/' + id);
+      if (shell.status !== 200) throw new Error('gateway HTTP ' + shell.status);
+      const doc = parseHtml(shell.text, shell.url);
+      if (doc.getElementById('zd-gateway-config')) return { html: shell.text, doc };
+
+      const csrf = csrfMeta(doc);
+      if (!csrf) throw new Error('gateway shell has no csrf');
+      const body = new URLSearchParams({ _token: csrf, blocked: '0', referer: '', ec: '' });
+      const r = await fetch('/' + id, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Referer: location.origin + '/' + id,
+          Origin: location.origin,
+        },
+        body: body.toString(),
+      });
+      const html = await r.text();
+      if (r.status !== 200) throw new Error('gateway post HTTP ' + r.status);
+      const doc2 = parseHtml(html, location.origin + '/' + id);
+      if (!doc2.getElementById('zd-gateway-config')) throw new Error('gateway config missing');
+      return { html, doc: doc2 };
+    }
+
+    async function proceed(id) {
+      const { html, doc } = await gatewayHtml(id);
+      const cfgEl = doc.getElementById('zd-gateway-config');
+      let cfg;
+      try { cfg = JSON.parse(cfgEl.textContent).altcha; } catch (_) { throw new Error('bad gateway config'); }
+      if (!cfg) throw new Error('gateway has no altcha block');
+
+      const csrf = csrfMeta(doc);
+      if (!csrf) throw new Error('gateway has no csrf');
+      const altcha = await solveAltcha(cfg);
+
+      const r = await fetch('/' + id + '/gateway/proceed', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-TOKEN': csrf,
+          'X-Requested-With': 'XMLHttpRequest',
+          Accept: 'application/json',
+          Referer: location.origin + '/' + id,
+          Origin: location.origin,
+        },
+        body: JSON.stringify({ altcha }),
+      });
+      const txt = await r.text();
+      if (r.status !== 200) throw new Error('proceed HTTP ' + r.status + ' ' + txt.slice(0, 80));
+      return html;
+    }
+
+    /** The /file page: `_dlt` + csrf, then down_2 (down_1 is never sent). */
+    async function tokens() {
+      const p = await fetchText('/' + idFromPath() + '/file');
+      if (p.status !== 200) throw new Error('file page HTTP ' + p.status);
+      const doc = parseHtml(p.text, p.url);
+      const dltEl = queryDeep(doc, 'input[name="_dlt"]');
+      const dlt = dltEl && dltEl.getAttribute('value');
+      const csrf = csrfMeta(doc);
+      if (!dlt) throw new Error('no _dlt on file page');
+      return { dlt, csrf };
+    }
+
+    async function down2(dlt, csrf) {
+      const id = idFromPath();
+      const body = new URLSearchParams({ _token: csrf, _dlt: dlt, p: 'down_2', method: 'free' });
+      const r = await fetch('/' + id + '/file', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Referer: location.origin + '/' + id + '/file',
+          Origin: location.origin,
+        },
+        body: body.toString(),
+      });
+      const html = await r.text();
+      if (r.status !== 200) throw new Error('down_2 HTTP ' + r.status);
+      const doc = parseHtml(html, location.origin + '/' + id + '/file');
+      const next = queryDeep(doc, 'input[name="_dlt"]');
+      const tok = (next && next.getAttribute('value'))
+        || (html.match(/"token"\s*:\s*"([^"]+)"/) || [])[1]
+        || dlt;
+      const ncsrf = csrfMeta(doc) || csrf;
+      return { dlt: tok, csrf: ncsrf };
+    }
+
+    async function generate(dlt, csrf) {
+      const id = idFromPath();
+      const r = await fetch('/' + id + '/file/generate', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-TOKEN': csrf,
+          'X-Requested-With': 'XMLHttpRequest',
+          Accept: 'application/json',
+          Referer: location.origin + '/' + id + '/file',
+          Origin: location.origin,
+        },
+        body: JSON.stringify({ _dlt: dlt }),
+      });
+      const txt = await r.text();
+      let j = null;
+      try { j = JSON.parse(txt); } catch (_) { /* handled below */ }
+      if (r.status !== 200 || !j || !j.download_link) {
+        throw new Error('generate failed: ' + ((j && j.error) || r.status));
+      }
+      if (!isHttpUrl(j.download_link)) throw new Error('generate returned a non-url');
+      return j.download_link;
+    }
+
+    /** Full chain, no waiting anywhere. */
+    async function resolve() {
+      const id = idFromPath();
+      if (!id) throw new Error('not a file page');
+      const key = 'zd:' + id;
+      const hit = cache.get(key, CACHE_TTL);
+      if (hit) return hit;
+
+      return once(key, async () => {
+        const onFile = /\/file\/?$/.test(location.pathname);
+
+        // Landed on the shell/gateway: mint the session token first.
+        if (!onFile && !queryDeep(document, '#down_1Form')) {
+          await proceed(id);
+        }
+        const { dlt, csrf } = await tokens();
+        const t2 = await down2(dlt, csrf);
+        const link = await generate(t2.dlt, t2.csrf);
+        cache.set(key, link);
+        return link;
+      });
+    }
+
+    /**
+     * The free path exposes only a two-stage timer UI; plant a real button
+     * under the file info that runs the whole chain in one click.
+     */
+    function injectButton() {
+      if (document.getElementById('zd-fbt-btn')) return true;
+      const host = (() => {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+          acceptNode: (n) => (n.textContent && n.textContent.includes('You have requested'))
+            ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT,
+        });
+        const node = walker.nextNode();
+        return node ? node.parentElement : null;
+      })() || document.querySelector('main h1, h1');
+      if (!host || !host.parentNode) return false;
+
+      const native = [...document.querySelectorAll('button, a')]
+        .find((b) => /^free\s*download$/i.test((b.textContent || '').trim().replace(/\s+/g, ' ')));
+
+      const btn = native ? native.cloneNode(true) : document.createElement('button');
+      btn.removeAttribute('name');
+      btn.removeAttribute('id');
+      if (!native) { btn.type = 'button'; btn.textContent = 'Free Download'; }
+      btn.id = 'zd-fbt-btn';
+      btn.setAttribute('data-fbt', 'zdrive');
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        drive(resolve, 'ZincDrive link');
+      }, true);
+
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'margin:12px 0 4px;display:flex;gap:8px;align-items:center';
+      wrap.appendChild(btn);
+      host.insertAdjacentElement('afterend', wrap);
+      log('zdrive: injected button');
+      return true;
+    }
+
+    return {
+      id: 'zincdrive',
+      name: 'ZincDrive',
+      match: /(^|\.)(zdrive\.to|zincdrive\.com)$/,
+      resolve,
+      solveAltcha,
+      idFromPath,
+
+      start() { /* nothing before the tree exists */ },
+
+      ready() {
+        const id = idFromPath();
+        if (!id) return false;
+        if (/\/file\/?$/.test(location.pathname)) {
+          if (CFG.auto) drive(resolve, 'ZincDrive link');
+          return true;
+        }
+        let tries = 0;
+        const tick = () => { if (injectButton() || ++tries > 60) clearInterval(iv); };
+        const iv = setInterval(tick, 500);
+        tick();
+        return false;
+      },
+    };
+  })();
+
+  /* ==========================================================================
+   * Provider: apkcube.com
+   * ========================================================================== */
+
+  const ApkCube = (() => {
+    const TURNSTILE_FALLBACK_KEY = '0x4AAAAAAAAq3Xaf-42Wwe44';   // measured in the page source
+    const TURNSTILE_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    const URL_TTL = 10 * 60 * 1000;
+
+    const JSON_HEADERS = {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+    };
+
+    function packageName() {
+      const m = location.pathname.match(/\/[^/]+\/([A-Za-z][\w.]*\.[\w.]+)\/download\b/);
+      return m ? m[1] : null;
+    }
+
+    const wantedVersion = () => {
+      try {
+        const v = new URLSearchParams(location.search).get('version');
+        return v && v.trim() ? v.trim() : null;
+      } catch (_) { return null; }
+    };
+
+    /** Exact versionName wins; else highest versionCode. `arch` is not trustworthy. */
+    function pickApk(apks, versionName) {
+      if (!Array.isArray(apks) || !apks.length) return null;
+      if (versionName) {
+        const hit = apks.find((a) => String(a.versionName) === String(versionName));
+        if (hit) return hit;
+      }
+      return apks.slice().sort((a, b) => (Number(b.versionCode) || 0) - (Number(a.versionCode) || 0))[0];
+    }
+
+    function siteKey() {
+      const m = document.documentElement.innerHTML.match(/0x4A[A-Za-z0-9_-]{5,}/);
+      return m ? m[0] : TURNSTILE_FALLBACK_KEY;
+    }
+
+    function loadTurnstile() {
+      if (window.turnstile && typeof window.turnstile.render === 'function') return Promise.resolve(window.turnstile);
+      return new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = TURNSTILE_SRC;
+        s.async = true;
+        s.defer = true;
+        s.onload = () => (window.turnstile && window.turnstile.render)
+          ? resolve(window.turnstile) : reject(new Error('turnstile API missing'));
+        s.onerror = () => reject(new Error('turnstile script failed'));
+        (document.head || document.documentElement).appendChild(s);
+      });
+    }
+
+    /**
+     * Our own widget: the site only renders its Turnstile after the hold
+     * slider, so replacing that path would leave no token at all. The token is
+     * the one thing the server verifies for real (no captchaToken with a valid
+     * pageToken -> 403 FIREWALL_BLOCKED), so it is not forgeable here.
+     */
+    async function turnstileToken() {
+      const ts = await loadTurnstile();
+      const key = siteKey();
+      return new Promise((resolve, reject) => {
+        const holder = document.createElement('div');
+        holder.style.cssText = 'position:fixed;left:-9999px;top:0;width:0;height:0;overflow:hidden';
+        document.body.appendChild(holder);
+
+        let settled = false;
+        let widgetId = null;
+        const done = (fn, v) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try { ts.remove(widgetId); } catch (_) {}
+          try { holder.remove(); } catch (_) {}
+          fn(v);
+        };
+        const timer = setTimeout(() => done(reject, new Error('turnstile timeout')), 45000);
+
+        try {
+          widgetId = ts.render(holder, {
+            sitekey: key,
+            action: 'download',
+            execution: 'execute',
+            appearance: 'interaction-only',
+            callback: (tok) => (typeof tok === 'string' && tok.length >= 32)
+              ? done(resolve, tok) : done(reject, new Error('malformed turnstile token')),
+            'error-callback': (code) => done(reject, new Error('turnstile error: ' + code)),
+            'timeout-callback': () => done(reject, new Error('turnstile challenge timed out')),
+          });
+          if (typeof ts.execute === 'function') { try { ts.execute(widgetId); } catch (_) {} }
+        } catch (e) { done(reject, e); }
+      });
+    }
+
+    let lastMint = null;
+
+    async function resolve() {
+      const pkg = packageName();
+      if (!pkg) throw new Error('not a download page');
+      if (lastMint && Date.now() - lastMint.at < URL_TTL) return lastMint.url;
+
+      const apksRes = await fetch('/api/apps/' + encodeURIComponent(pkg) + '/apks', {
+        credentials: 'same-origin', headers: { ...JSON_HEADERS },
+      });
+      if (!apksRes.ok) throw new Error('apks HTTP ' + apksRes.status);
+      const apksBody = await apksRes.json();
+      const apk = pickApk(apksBody && apksBody.apks, wantedVersion());
+      if (!apk) throw new Error('no matching build');
+
+      const tokRes = await fetch('/api/apps/' + encodeURIComponent(pkg) + '/download-token', {
+        method: 'POST', credentials: 'same-origin', headers: { ...JSON_HEADERS },
+      });
+      if (!tokRes.ok) throw new Error('download-token HTTP ' + tokRes.status);
+      const pageToken = (await tokRes.json()).token;
+
+      const captchaToken = await turnstileToken();
+
+      const reqRes = await fetch('/api/downloads/request', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { ...JSON_HEADERS },
+        body: JSON.stringify({
+          packageName: pkg,
+          apkId: apk.apkId,
+          install: false,
+          pwa: false,
+          pageToken,
+          captchaToken,
+        }),
+      });
+      let payload = null;
+      try { payload = await reqRes.json(); } catch (_) { /* empty body possible */ }
+      if (!reqRes.ok) {
+        const err = (payload && payload.error) || {};
+        throw new Error((err.code || reqRes.status) + ': ' + (err.message || 'request refused'));
+      }
+      const url = payload && (payload.url || (payload.data && payload.data.url));
+      if (!isHttpUrl(url)) throw new Error('mint returned no url');
+      lastMint = { url, at: Date.now() };
+      return url;
+    }
+
+    // Measured labels: "Download this build" (locale key downloadOptions.downloadBuild)
+    // and the newer "Download APKS" + size. The custom-bundle sibling must never match.
+    const CTA = /^download\b(?!\s*custom)/i;
+
+    function siteCta() {
+      for (const el of document.querySelectorAll('button, a')) {
+        if (el.getAttribute('data-fbt') === 'apkcube') continue;
+        const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (CTA.test(t)) return el;
+      }
+      return null;
+    }
+
+    /**
+     * Deliberately does NOT replace the site's CTA. The only server-side proof
+     * is Turnstile, which can legitimately fail (blocked browser, hard network,
+     * CF error code) — and the user must still have the site's own working
+     * path when it does. So: our button is additive, and on failure it points
+     * the user at the site's button instead of dead-ending.
+     */
+    let busy = false;
+
+    async function onDirect(e) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (busy) return;
+      busy = true;
+      const btn = e.currentTarget;
+      const label = btn.textContent;
+      btn.textContent = 'Getting link…';
+      try {
+        const url = await resolve();
+        toast('Direct file ready', 'ok');
+        go(url);
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        toast('APKCube: ' + msg + ' — use the site\'s own Download button', 'err');
+        btn.textContent = label;
+      } finally {
+        busy = false;
+      }
+    }
+
+    function inject() {
+      if (document.getElementById('fbt-apkcube')) return true;
+      const cta = siteCta();
+      if (!cta || !cta.parentNode) return false;
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'fbt-apkcube';
+      btn.setAttribute('data-fbt', 'apkcube');
+      btn.textContent = 'Direct download';
+      btn.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;height:2.25rem;'
+        + 'padding:0 1rem;margin-inline-start:.5rem;border-radius:.125rem;border:1px solid rgb(0 0 0 / .12);'
+        + 'background:#0b7a4b;color:#fff;font:600 .875rem/1 system-ui,sans-serif;cursor:pointer';
+      btn.addEventListener('click', onDirect, true);
+      cta.insertAdjacentElement('afterend', btn);
+      return true;
+    }
+
+    return {
+      id: 'apkcube',
+      name: 'APKCube',
+      match: /(^|\.)apkcube\.com$/,
+      resolve,
+      packageName,
+
+      ready() {
+        if (!packageName()) return false;
+        if (inject()) return false;
+        let ticks = 0;
+        const obs = new MutationObserver(() => {
+          if (inject() || ++ticks > 400) obs.disconnect();
+        });
+        obs.observe(document.documentElement, { childList: true, subtree: true });
+        setTimeout(() => obs.disconnect(), 30000);
+        return false;
+      },
+    };
+  })();
+
+  /* ==========================================================================
+   * Provider: uploadrar.com
+   * ========================================================================== */
+
+  const UploadRar = (() => {
+    const ID_RE = /^\/([a-z0-9]{8,20})(?:\/|$)/i;
+
+    function fileId() {
+      const seg = (location.pathname.split('/').filter(Boolean)[0] || '');
+      return ID_RE.test('/' + seg) ? seg : null;
+    }
+
+    /**
+     * MEASURED: op=download2 alone mints the file link from a cold cookie jar —
+     * no landing page, no op=download1, no countdown, no session.
+     */
+    function mintBody(id) {
+      const p = new URLSearchParams();
+      p.set('op', 'download2');
+      p.set('id', id);
+      p.set('rand', '');
+      p.set('referer', '');
+      p.set('method_free', 'Free Download');
+      p.set('method_premium', '');
+      p.set('adblock_detected', '0');
+      return p.toString();
+    }
+
+    /** First /d/ anchor on any *.uploadrar.com host (fsNN.uploadrar.com:183/d/<sig>/<name>). */
+    function extractFileUrl(html) {
+      if (!html) return null;
+      const doc = parseHtml(html);
+      for (const a of doc.querySelectorAll('a[href]')) {
+        const href = a.getAttribute('href');
+        if (!isHttpUrl(href)) continue;
+        try {
+          const u = new URL(href);
+          if (/(^|\.)uploadrar\.com$/i.test(u.hostname) && /\/d\//.test(u.pathname)) {
+            return u.href.replace(/&amp;/g, '&');
+          }
+        } catch (_) { /* skip */ }
+      }
+      const m = html.match(/href="(https?:\/\/[^"]*uploadrar\.com[^"]*\/d\/[^"]+)"/i);
+      return m ? m[1].replace(/&amp;/g, '&') : null;
+    }
+
+    const isErrorPage = (html) => !extractFileUrl(html)
+      && /No such file|File Not Found|File was removed|Too many|<div class="err">/i.test(html || '');
+
+    async function resolve() {
+      const id = fileId();
+      if (!id) throw new Error('no file id');
+      const r = await fetch('/' + id, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Referer: location.href,
+          Origin: location.origin,
+        },
+        body: mintBody(id),
+      });
+      const html = await r.text();
+      if (r.status === 429) throw new Error('rate limited — retry in a minute');
+      if (isErrorPage(html)) throw new Error('site refused: no such file or blocked');
+      const url = extractFileUrl(html);
+      if (!url) throw new Error('no /d/ link in response');
+      return url;   // IP-bound, ~24 h: never cached
+    }
+
+    function inject() {
+      if (document.getElementById('fbt-uploadrar')) return true;
+      const native = document.querySelector('button[name="method_free"], button[value="Free Download"]');
+      if (!native) return false;
+      const btn = native.cloneNode(false);
+      btn.removeAttribute('name');
+      btn.removeAttribute('value');
+      btn.id = 'fbt-uploadrar';
+      btn.setAttribute('data-fbt', 'uploadrar');
+      btn.type = 'button';
+      btn.textContent = '⚡ Direct download (skip wait)';
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        drive(resolve, 'UploadRAR link');
+      }, true);
+      native.replaceWith(btn);
+      return true;
+    }
+
+    return {
+      id: 'uploadrar',
+      name: 'UploadRAR',
+      match: /(^|\.)uploadrar\.com$/,
+      resolve,
+      extractFileUrl,
+      fileId,
+
+      ready() {
+        if (!fileId()) return false;
+        if (CFG.auto) drive(resolve, 'UploadRAR link');
+        let ticks = 0;
+        const iv = setInterval(() => { if (inject() || ++ticks > 40) clearInterval(iv); }, 250);
+        return true;
+      },
+    };
+  })();
+
+  /* ==========================================================================
+   * Registry — add new hosts here (see docs/ADD_A_HOST.md for the template)
+   * ========================================================================== */
+
+  registerProvider(LiteApks);
+  registerProvider(ZincDrive);
+  registerProvider(ApkCube);
+  registerProvider(UploadRar);
+
+  /* ==========================================================================
+   * Wiring
+   * ========================================================================== */
+
+  const ACTIVE = activeProviders();
+
+  // Expose the registry before any early return, so a host that is matched by
+  // the header but not by a provider (or a future host added to @match only)
+  // is debuggable from the console instead of looking like a dead script.
+  window.fbt = { providers: PROVIDERS, active: ACTIVE, ctx, LiteApks, ZincDrive, ApkCube, UploadRar };
+
+  if (!ACTIVE.length) { log('no provider for', location.hostname); return; }
+  log('active:', ACTIVE.map((p) => p.id).join(', '), 'at', location.href);
+
+  for (const p of ACTIVE) {
+    try { if (typeof p.start === 'function') p.start(ctx); } catch (e) { log(p.id, 'start', e); }
+  }
+
+  document.addEventListener('click', (e) => {
+    for (const p of ACTIVE) {
+      if (typeof p.click !== 'function') continue;
+      try { if (p.click(e, ctx) === true) return; } catch (err) { log(p.id, 'click', err); }
+    }
+  }, true);
+
+  document.addEventListener('pointerenter', (e) => {
+    for (const p of ACTIVE) {
+      if (typeof p.hover !== 'function') continue;
+      try { p.hover(e, ctx); } catch (_) { /* prefetch is best-effort */ }
+    }
+  }, true);
+
+  const ready = () => {
+    for (const p of ACTIVE) {
+      if (typeof p.ready !== 'function') continue;
+      try { p.ready(ctx); } catch (err) { log(p.id, 'ready', err); }
+    }
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', ready, { once: true });
+  } else {
+    ready();
+  }
+
+})();

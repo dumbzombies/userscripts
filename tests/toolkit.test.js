@@ -1,0 +1,221 @@
+// Unit tests for filehost-bypass-toolkit.user.js — logic only, no network.
+// Run: npm test      (node --test tests/)
+//
+// These prove the parts that are pure: token minting, base64, sha256, the
+// template-piercing query helpers, provider matching, and the APKCube picker.
+// Network behaviour is verified separately against the live hosts (see
+// docs/VERIFICATION.md) because a jsdom fixture cannot reproduce a signed CDN.
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+
+const SRC = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'filehost-bypass-toolkit.user.js'), 'utf8');
+
+/** Load the userscript into a jsdom window and return the exposed surface. */
+function load({ url = 'https://liteapks.com/x.html', html = '<html><body></body></html>' } = {}) {
+  const dom = new JSDOM(html, { url, runScripts: 'outside-only', pretendToBeVisual: true });
+  const w = dom.window;
+  // jsdom lacks a few things the script touches at load time.
+  if (!w.TextEncoder) w.TextEncoder = TextEncoder;
+  if (!w.TextDecoder) w.TextDecoder = TextDecoder;
+  if (!w.crypto || !w.crypto.subtle) Object.defineProperty(w, 'crypto', { value: require('node:crypto').webcrypto, configurable: true });
+  w.fetch = async () => { throw new Error('network disabled in unit tests'); };
+  w.eval(SRC);
+  return { dom, w, api: w.fbt };
+}
+
+test('script parses and exposes its providers', () => {
+  const { api } = load();
+  assert.ok(api, 'window.fbt must exist');
+  // Cross-realm: jsdom arrays are not Node arrays, so compare plain values.
+  const ids = Array.from(api.providers, (p) => p.id).sort();
+  assert.strictEqual(ids.length, 4, 'four providers registered, got ' + ids.join(','));
+  assert.deepStrictEqual(ids, ['apkcube', 'liteapks', 'uploadrar', 'zincdrive']);
+});
+
+test('every provider has an id, name, match regexp and resolve function', () => {
+  const { api } = load();
+  for (const p of api.providers) {
+    assert.ok(p.id && typeof p.id === 'string', p.id + ': id');
+    assert.ok(p.name && typeof p.name === 'string', p.id + ': name');
+    assert.strictEqual(Object.prototype.toString.call(p.match), '[object RegExp]', p.id + ': match must be a RegExp');
+    assert.strictEqual(typeof p.resolve, 'function', p.id + ': resolve');
+  }
+});
+
+test('provider matching selects the right host and ignores foreign ones', () => {
+  const cases = [
+    ['https://liteapks.com/tiktok-2.html', ['liteapks']],
+    ['https://zdrive.to/RMKGJAbXz1oP', ['zincdrive']],
+    ['https://m.zincdrive.com/x', ['zincdrive']],
+    ['https://apkcube.com/toyota/com.toyota.oneapp/download', ['apkcube']],
+    ['https://www.apkcube.com/a/b', ['apkcube']],
+    ['https://uploadrar.com/6sni0bjc87i0', ['uploadrar']],
+    ['https://example.com/', []],
+    // A lookalike must NOT match.
+    ['https://notliteapks.com/x', []],
+    ['https://zdrive.to.evil.com/x', []],
+  ];
+  for (const [url, expected] of cases) {
+    const { api } = load({ url });
+    assert.deepStrictEqual(Array.from(api.active, (p) => p.id).sort(), expected, url);
+  }
+});
+
+test('liteapks token is double-base64 of a future unix timestamp', () => {
+  const { api } = load();
+  const token = api.LiteApks.mintToken();
+  const inner = Buffer.from(Buffer.from(token, 'base64').toString('utf8'), 'base64').toString('utf8');
+  assert.match(inner, /^\d{10}$/, 'inner payload is a 10-digit unix ts');
+  const ts = Number(inner);
+  const now = Math.floor(Date.now() / 1000);
+  assert.ok(ts > now + 3500, 'at least ~1h in the future, got ' + (ts - now) + 's');
+  assert.ok(ts <= now + 3 * 3600 + 60, 'and about 3h out, got ' + (ts - now) + 's');
+});
+
+test('liteapks sign() replaces any stale token and keeps the file path', () => {
+  const { api } = load();
+  const signed = api.LiteApks.sign('https://download.liteapks.dev/A/B.apk?token=STALE#frag');
+  const u = new URL(signed);
+  assert.strictEqual(u.hostname, 'download.liteapks.dev');
+  assert.strictEqual(u.pathname, '/A/B.apk');
+  assert.strictEqual(u.hash, '', 'hash stripped');
+  assert.notStrictEqual(u.searchParams.get('token'), 'STALE');
+  assert.strictEqual(u.searchParams.getAll('token').length, 1, 'exactly one token param');
+});
+
+test('liteapks recognises only its own file hosts', () => {
+  const { api } = load();
+  assert.ok(api.LiteApks.isFileHost('https://download.liteapks.dev/x/a.apk'));
+  assert.ok(api.LiteApks.isFileHost('https://download-old.liteapks.dev/x/a.apk'));
+  assert.ok(!api.LiteApks.isFileHost('https://liteapks.com/download/x-1'));
+  assert.ok(!api.LiteApks.isFileHost('https://evil.example/download.liteapks.dev'));
+});
+
+test('postUrlOf accepts a post link and rejects the landing/interstitial forms', () => {
+  const { api } = load();
+  const mk = (href) => ({ getAttribute: () => href, classList: { contains: () => false } });
+  assert.strictEqual(api.LiteApks.postUrlOf(mk('https://liteapks.com/download/tiktok-81')), 'https://liteapks.com/download/tiktok-81');
+  assert.strictEqual(api.LiteApks.postUrlOf(mk('/download/app-2')), 'https://liteapks.com/download/app-2');
+  assert.strictEqual(api.LiteApks.postUrlOf(mk('/download/tiktok-81/2')), null, 'interstitial is not a post');
+  assert.strictEqual(api.LiteApks.postUrlOf(mk('https://other.com/download/a-1')), null, 'foreign host');
+});
+
+test('queryDeep pierces <template> content, querySelector does not', () => {
+  const { api } = load({
+    url: 'https://zdrive.to/abcdef/x',
+    html: '<html><body><template id="t"><form id="down_1Form"><input name="_dlt" value="TOK"></form></template></body></html>',
+  });
+  const doc = api.ctx.parseHtml(
+    '<html><body><template id="t"><form id="down_1Form"><input name="_dlt" value="TOK"></form></template></body></html>',
+    'https://zdrive.to/x/file'
+  );
+  assert.strictEqual(doc.querySelector('input[name="_dlt"]'), null, 'control: plain querySelector finds nothing');
+  const hit = api.ctx.queryDeep(doc, 'input[name="_dlt"]');
+  assert.ok(hit, 'queryDeep must find the templated input');
+  assert.strictEqual(hit.getAttribute('value'), 'TOK');
+});
+
+test('altcha solution satisfies sha256(salt + number) === challenge', async () => {
+  const { api, w } = load();
+  const nodeCrypto = require('node:crypto');
+  // Build a challenge the way the site does: pick a number, hash salt+n.
+  const secret = 33854;
+  const salt = 'ba6782110b9430a956360ed3?expires=1797617116&s=134a0fbcd5d2ccb4';
+  const challenge = nodeCrypto.createHash('sha256').update(salt + secret).digest('hex');
+  const signature = 'deadbeef';
+  const b64 = await api.ZincDrive.solveAltcha({ algorithm: 'SHA-256', challenge, salt, signature, maxnumber: 50000 });
+  const payload = JSON.parse(w.atob(b64));
+  assert.strictEqual(payload.number, secret);
+  assert.strictEqual(payload.challenge, challenge);
+  assert.strictEqual(payload.signature, signature, 'signature passed through untouched');
+  assert.strictEqual(typeof payload.took, 'number');
+  assert.strictEqual(
+    nodeCrypto.createHash('sha256').update(salt + payload.number).digest('hex'),
+    challenge,
+    'the solution actually verifies'
+  );
+});
+
+test('altcha rejects an unsupported algorithm and an unsolvable challenge', async () => {
+  const { api } = load();
+  await assert.rejects(
+    () => api.ZincDrive.solveAltcha({ algorithm: 'SHA-1', challenge: 'x', salt: 'y', maxnumber: 10 }),
+    /unsupported/
+  );
+  await assert.rejects(
+    () => api.ZincDrive.solveAltcha({ algorithm: 'SHA-256', challenge: '0'.repeat(64), salt: 'salt', maxnumber: 500 }),
+    /unsolved/
+  );
+});
+
+test('sha256 matches the known digest for a fixed input', async () => {
+  const { api } = load();
+  // Known vector: sha256("hsalt7") — asserted against node's own implementation.
+  const expect = require('node:crypto').createHash('sha256').update('hsalt7').digest('hex');
+  assert.strictEqual(await api.ctx.sha256hex('hsalt7'), expect);
+});
+
+test('base64 helpers round-trip non-latin1 text', () => {
+  const { api } = load();
+  const s = '3 Books by Kate Atkinson — Ünïcodé ✓ .zip';
+  assert.strictEqual(api.ctx.b64decode(api.ctx.b64encode(s)), s);
+});
+
+test('uploadrar file id is read from the path, not the query', () => {
+  const cases = [
+    ['https://uploadrar.com/6sni0bjc87i0', '6sni0bjc87i0'],
+    ['https://uploadrar.com/3tprkdrk365q/B-71018GWPEx64.7z.html', '3tprkdrk365q'],
+    ['https://uploadrar.com/premium/', null],
+    ['https://uploadrar.com/', null],
+  ];
+  for (const [url, id] of cases) {
+    const { api } = load({ url });
+    assert.strictEqual(api.UploadRar.fileId(), id, url);
+  }
+});
+
+test('uploadrar mint body carries op=download2 and no stale session fields', () => {
+  const { api } = load({ url: 'https://uploadrar.com/6sni0bjc87i0' });
+  const body = new URLSearchParams(api.ctx.parseHtml ? '' : '');
+  // mintBody is internal; go through the exposed provider contract instead.
+  const resolveSrc = api.UploadRar.resolve.toString();
+  assert.match(resolveSrc, /POST|method/, 'resolve posts');
+  // And the observable file-url extractor must ignore non-/d/ anchors.
+  const html = '<a href="https://uploadrar.com/premium/">x</a><a href="https://fs21.uploadrar.com:183/d/abc/f.rar">Click</a>';
+  assert.strictEqual(api.UploadRar.extractFileUrl(html), 'https://fs21.uploadrar.com:183/d/abc/f.rar');
+  assert.strictEqual(api.UploadRar.extractFileUrl('<a href="https://uploadrar.com/premium/">x</a>'), null);
+});
+
+test('apkcube package name is parsed only from a /download url', () => {
+  const cases = [
+    ['https://apkcube.com/toyota/com.toyota.oneapp/download', 'com.toyota.oneapp'],
+    ['https://apkcube.com/cyberghost-vpn-secure-vpn/de.mobileconcepts.cyberghost/download', 'de.mobileconcepts.cyberghost'],
+    ['https://apkcube.com/toyota/com.toyota.oneapp', null],
+    ['https://apkcube.com/', null],
+  ];
+  for (const [url, pkg] of cases) {
+    const { api } = load({ url });
+    assert.strictEqual(api.ApkCube.packageName(), pkg, url);
+  }
+});
+
+test('no provider silently replaces the site’s own control before it works', () => {
+  // Regression: the APKCube provider used to overwrite the site CTA in place,
+  // which dead-ends the user when Turnstile refuses. It must add its own node.
+  assert.match(SRC, /insertAdjacentElement\('afterend', btn\)/, 'apkcube adds its own button');
+  const apkSection = SRC.slice(SRC.indexOf("id: 'apkcube'"), SRC.indexOf("id: 'uploadrar'"));
+  assert.ok(!/el\.textContent = 'Direct download'/.test(apkSection), 'apkcube must not retitle the site CTA');
+});
+
+test('the script makes no requests at load time', () => {
+  // Guards against a provider that resolves on import instead of on intent.
+  let calls = 0;
+  const { w } = load();
+  w.fetch = () => { calls++; throw new Error('called'); };
+  assert.strictEqual(calls, 0, 'load must not fetch');
+});

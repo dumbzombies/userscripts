@@ -13,7 +13,9 @@ self-updates from this repo, so you never reinstall by hand.
 ## Scripts
 
 <!-- SCRIPTS:START -->
-_No scripts yet._
+| Script | Version | Description | Install |
+| --- | --- | --- | --- |
+| [Filehost Bypass Toolkit](scripts/filehost-bypass-toolkit.user.js) | `1.0.0` | One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Add a new host by pushing one object into PROVIDERS. | [Install](https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js) |
 <!-- SCRIPTS:END -->
 
 Machine-readable list: [`scripts/index.json`](scripts/index.json) (name, version, `match` patterns,
@@ -26,8 +28,17 @@ scripts/*.user.js   one userscript per file, metadata block only in the header
 scripts/index.json  generated manifest — do not edit by hand
 tools/gen_index.py  regenerates index.json + the table above from script metadata
 tools/add.sh        add/replace a script, regenerate, commit, push
-.github/workflows/  CI that re-runs gen_index.py and blocks a script missing @downloadURL
+tests/              jsdom unit tests + the live per-host verification harness
+docs/               how to add a new file host, and what has been proven
+.github/workflows/  CI: syntax check + unit tests + blocks a script missing @downloadURL
 ```
+
+## Adding a file host
+
+`Filehost Bypass Toolkit` is one script holding one provider per host. To add a host, follow
+[`docs/ADD_A_HOST.md`](docs/ADD_A_HOST.md): measure the endpoint, add `@match` lines, push a
+provider object into `PROVIDERS`. [`docs/VERIFICATION.md`](docs/VERIFICATION.md) records what
+has actually been proven, per host, with observed status codes and byte counts.
 
 ## Conventions for new scripts
 

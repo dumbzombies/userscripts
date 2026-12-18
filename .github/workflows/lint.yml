@@ -24,6 +24,12 @@ jobs:
           [ ${#files[@]} -gt 0 ] || { echo "no scripts yet"; exit 0; }
           for f in "${files[@]}"; do echo "node --check $f"; node --check "$f"; done
 
+      - name: Install test deps
+        run: npm install --no-audit --no-fund
+
+      - name: Unit tests (jsdom, no network)
+        run: npm test
+
       - name: Manifest and README table are up to date
         run: |
           python3 tools/gen_index.py --write

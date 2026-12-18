@@ -1,4 +1,31 @@
 {
-  "count": 0,
-  "scripts": []
+  "count": 1,
+  "scripts": [
+    {
+      "name": "Filehost Bypass Toolkit",
+      "version": "1.0.0",
+      "description": "One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Add a new host by pushing one object into PROVIDERS.",
+      "author": "datamine",
+      "namespace": "https://github.com/dumbzombies/userscripts",
+      "match": [
+        "https://liteapks.com/*",
+        "https://zdrive.to/*",
+        "https://*.zincdrive.com/*",
+        "https://apkcube.com/*",
+        "https://www.apkcube.com/*",
+        "https://uploadrar.com/*",
+        "https://www.uploadrar.com/*"
+      ],
+      "grant": [
+        "none"
+      ],
+      "require": [],
+      "file": "filehost-bypass-toolkit.user.js",
+      "install": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js",
+      "downloadURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js",
+      "updateURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js",
+      "sha256": "27ac94f9a9dd27a01e4f0d7256bca9c31d903cd1f295f2d70580133e927183e2",
+      "bytes": 44453
+    }
+  ]
 }
