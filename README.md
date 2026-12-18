@@ -15,6 +15,7 @@ self-updates from this repo, so you never reinstall by hand.
 <!-- SCRIPTS:START -->
 | Script | Version | Description | Install |
 | --- | --- | --- | --- |
+| [CF Workers AI key minter (key manager)](scripts/cf-wai-minter.user.js) | `11.1.0` | Click the floating cloud to open the key manager, pick a scope (Workers AI, or every account permission), press Mint: resolves the real account and live-resolves permission groups, mints, then proves the key by reading its policy back plus a live same-origin inference call — and revokes the token if the proof fails. Lists, rotates and deletes every user token. | [Install](https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/cf-wai-minter.user.js) |
 | [Filehost Bypass Toolkit](scripts/filehost-bypass-toolkit.user.js) | `1.1.0` | One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Survives SPA navigation; add a host with one object. | [Install](https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js) |
 <!-- SCRIPTS:END -->
 

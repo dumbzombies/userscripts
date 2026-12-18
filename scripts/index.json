@@ -1,6 +1,27 @@
 {
-  "count": 1,
+  "count": 2,
   "scripts": [
+    {
+      "name": "CF Workers AI key minter (key manager)",
+      "version": "11.1.0",
+      "description": "Click the floating cloud to open the key manager, pick a scope (Workers AI, or every account permission), press Mint: resolves the real account and live-resolves permission groups, mints, then proves the key by reading its policy back plus a live same-origin inference call \u2014 and revokes the token if the proof fails. Lists, rotates and deletes every user token.",
+      "author": "",
+      "namespace": "https://dash.cloudflare.com/",
+      "match": [
+        "https://dash.cloudflare.com/*"
+      ],
+      "grant": [
+        "GM.xmlHttpRequest",
+        "GM_xmlhttpRequest"
+      ],
+      "require": [],
+      "file": "cf-wai-minter.user.js",
+      "install": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/cf-wai-minter.user.js",
+      "downloadURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/cf-wai-minter.user.js",
+      "updateURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/cf-wai-minter.user.js",
+      "sha256": "c6b7919aca94e855c40eeb323167136a7066909163708e514a141924794e25ee",
+      "bytes": 52616
+    },
     {
       "name": "Filehost Bypass Toolkit",
       "version": "1.1.0",
