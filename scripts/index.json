@@ -24,8 +24,8 @@
     },
     {
       "name": "Filehost Bypass Toolkit",
-      "version": "1.1.0",
-      "description": "One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Survives SPA navigation; add a host with one object.",
+      "version": "1.2.0",
+      "description": "One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Plus UpFiles: wall and countdown gone, real captcha reached immediately. Survives SPA navigation; add a host with one object.",
       "author": "datamine",
       "namespace": "https://github.com/dumbzombies/userscripts",
       "match": [
@@ -35,7 +35,9 @@
         "https://apkcube.com/*",
         "https://www.apkcube.com/*",
         "https://uploadrar.com/*",
-        "https://www.uploadrar.com/*"
+        "https://www.uploadrar.com/*",
+        "https://upfiles.com/*",
+        "https://upfilesgo.com/*"
       ],
       "grant": [
         "none"
@@ -45,8 +47,8 @@
       "install": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js",
       "downloadURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js",
       "updateURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js",
-      "sha256": "2122803e0c6b8d7853a97e2c44a23442db274ad2c4e984953ba3a70c8d984c82",
-      "bytes": 49175
+      "sha256": "236720cc3d0b7bd128a501192150cf60fc0d6d77495278704289b2ee7487fd30",
+      "bytes": 58945
     }
   ]
 }

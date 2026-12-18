@@ -23,10 +23,35 @@ an expectation.
 | apkcube.com | button injected next to (not over) the site CTA | `Direct download`, site CTA intact and clickable |
 | apkcube.com | `/apks`, `/download-token` APIs | `200`, `200`, page token issued |
 | apkcube.com | `/api/downloads/request` without a captcha token | `403 FIREWALL_BLOCKED` — the gate is real |
+| upfiles.com | wall template removed by the toolkit | `template[data-ladder-wall]` 1 → **0**, free button released |
+| upfiles.com | centratag ad slots | all `display:none` |
+| upfiles.com | step 1 → step 2 | countdown form reached in ~160 ms, no countdown wait |
+| upfiles.com | captcha handoff | `[data-captcha]` sitekey `0x4AAAAAACOs2qXUfX8e7LFB`, state **`interactive`** (site owns the widget) |
+| upfiles.com | step 2 with no / empty / garbage / CF-shaped token | all four → same re-gated page, no download link |
 
-7/7 live checks pass; 17/17 unit assertions pass.
+13 live checks pass (7 core + 2 SPA + 9 UpFiles runs overlap); 30/30 unit assertions pass.
 
-## The one thing that cannot be proven from a sandbox
+## UpFiles: what is theatre and what is not
+
+MEASURED, on a gate page we uploaded ourselves (`/JiBrSYb`, 30-byte probe) because the
+site 404s invented ids:
+
+- **Theatre:** the wall. It ships inside `<template data-ladder-wall>` and is only promoted
+  by `file-gate-*.js`, a `javascript-obfuscator` build (9.9 KB, 86 string-table entries).
+  Remove the template and the page is intact with the wall inert.
+- **Theatre:** the countdown. Step 1 answers in ~160 ms and the wait is a DOM countdown, so
+  asking for step 2 immediately works.
+- **Real:** the Turnstile verdict inside step 2. Submitted with no token, an empty token, a
+  garbage token and a well-formed Cloudflare-shaped token, all four land on the same
+  re-gated page — a bad token is indistinguishable from none.
+
+**Rendering the captcha ourselves is worse than leaving it alone.** The site's frontend
+chunk owns `[data-captcha]`, watches the hidden `cf-turnstile-response` input, and blocks
+submit while the state is `unsolved`. Our own widget left it `unsolved` with 0 iframes and
+the site never took over — a dead captcha plus a form it refused to submit. The provider now
+hands the widget to the site's own code, which is the only thing that can mark it solved.
+
+## The other thing that cannot be proven from a sandbox
 
 APKCube's `/api/downloads/request` verifies a **Turnstile** token server-side. Measured
 behaviour: a valid `pageToken` with no `captchaToken` is `403 FIREWALL_BLOCKED`; the

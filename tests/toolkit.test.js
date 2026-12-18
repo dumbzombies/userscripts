@@ -33,8 +33,8 @@ test('script parses and exposes its providers', () => {
   assert.ok(api, 'window.fbt must exist');
   // Cross-realm: jsdom arrays are not Node arrays, so compare plain values.
   const ids = Array.from(api.providers, (p) => p.id).sort();
-  assert.strictEqual(ids.length, 4, 'four providers registered, got ' + ids.join(','));
-  assert.deepStrictEqual(ids, ['apkcube', 'liteapks', 'uploadrar', 'zincdrive']);
+  assert.strictEqual(ids.length, 5, 'five providers registered, got ' + ids.join(','));
+  assert.deepStrictEqual(ids, ['apkcube', 'liteapks', 'upfiles', 'uploadrar', 'zincdrive']);
 });
 
 test('every provider has an id, name, match regexp and resolve function', () => {
@@ -43,7 +43,10 @@ test('every provider has an id, name, match regexp and resolve function', () => 
     assert.ok(p.id && typeof p.id === 'string', p.id + ': id');
     assert.ok(p.name && typeof p.name === 'string', p.id + ': name');
     assert.strictEqual(Object.prototype.toString.call(p.match), '[object RegExp]', p.id + ': match must be a RegExp');
-    assert.strictEqual(typeof p.resolve, 'function', p.id + ': resolve');
+    // A provider either mints a url (resolve) or works in-page (inPage: true),
+    // which is the honest shape for a host whose file needs a real captcha solve.
+    if (p.inPage) assert.strictEqual(typeof p.ready, 'function', p.id + ': in-page providers need ready()');
+    else assert.strictEqual(typeof p.resolve, 'function', p.id + ': resolve');
   }
 });
 
@@ -309,4 +312,92 @@ test('the mint cache is keyed by package, so an SPA hop cannot reuse the old app
   const src = SRC.slice(SRC.indexOf('let lastMint'), SRC.indexOf('const CTA ='));
   assert.match(src, /lastMint\.pkg === pkg/, 'cache validates the package');
   assert.match(src, /lastMint = \{ url, at: Date\.now\(\), pkg \}/, 'cache stores the package');
+});
+
+/* ------------------------------------------------------------------------ *
+ * UpFiles (upfiles.com / upfilesgo.com)
+ * ------------------------------------------------------------------------ *
+ * Shapes below were read off a real gate page we uploaded ourselves
+ * (/JiBrSYb), because upfiles 404s invented ids.
+ */
+
+const UP_GATE = `<div class="download-option" data-ladder data-allows-adblock="1">
+  <form action="https://upfilesgo.com/JiBrSYb" method="post" id="free-download-form">
+    <input type="hidden" name="_token" value="tok123">
+    <input type="hidden" name="download_type" value="free">
+    <button type="submit" disabled="disabled" data-wait-for="ladder centratag" id="link-button-free">
+      <span data-ladder-label="checking">Loading</span></button>
+  </form>
+  <template data-ladder-wall><div class="ab" role="alert">
+    <p class="ab-text">Please turn off your ad blocker, or any ad-blocking Private DNS or VPN, to continue.</p>
+  </div></template>
+</div>
+<div data-centratag-tag="qg8c8wg9w8"></div>`;
+
+const UP_STEP2 = `<form action="https://upfilesgo.com/file/countdown/JiBrSYb" method="post">
+    <input type="hidden" name="_token" value="tok456">
+    <button type="submit">Click here to download</button>
+  </form>
+  <div id="captcha-1" data-captcha="unsolved" data-sitekey="0x4AAAAAACOs2qXUfX8e7LFB"></div>`;
+
+test('upfiles: finds step 1 by its download_type field, not by id', () => {
+  const { api } = load({ url: 'https://upfiles.com/JiBrSYb', html: UP_GATE });
+  const form = api.UpFiles._.freeForm();
+  assert.ok(form, 'free form found');
+  assert.strictEqual(form.getAttribute('action'), 'https://upfilesgo.com/JiBrSYb');
+  assert.strictEqual(api.UpFiles._.captchaForm(), null, 'no step-2 form yet');
+  assert.strictEqual(api.UpFiles._.isDownloadPage(), true);
+});
+
+test('upfiles: finds step 2 by its countdown action and reads the real sitekey', () => {
+  const { api } = load({ url: 'https://upfilesgo.com/JiBrSYb', html: UP_STEP2 });
+  const form = api.UpFiles._.captchaForm();
+  assert.ok(form, 'countdown form found');
+  assert.match(form.getAttribute('action'), /\/file\/countdown\/JiBrSYb$/);
+  const t = api.UpFiles._.turnstileTarget();
+  assert.ok(t, 'captcha target found');
+  assert.strictEqual(t.sitekey, '0x4AAAAAACOs2qXUfX8e7LFB');
+});
+
+test('upfiles: stripWall removes the wall template and releases the button', () => {
+  // The driver calls start() at document-start, which already strips once. Use
+  // a provider whose start() is a no-op so the pre-strip state is observable.
+  const html = UP_GATE.replace('data-allows-adblock="1"', 'data-allows-adblock="0"')
+    .replace('disabled="disabled"', 'disabled="disabled" data-busy-by="centratag"');
+  const { api, w } = load({ url: 'https://upfiles.com/com.example.app/download', html });
+  const btn = w.document.getElementById('link-button-free');
+  assert.strictEqual(btn.disabled, true, 'button starts disabled, as the site ships it');
+  assert.strictEqual(w.document.querySelectorAll('template[data-ladder-wall]').length, 1);
+
+  const n = api.UpFiles._.stripWall();
+  assert.ok(n > 0, 'something was stripped');
+  assert.strictEqual(w.document.querySelectorAll('template[data-ladder-wall]').length, 0, 'wall template gone');
+  assert.strictEqual(btn.disabled, false, 'button released');
+  assert.strictEqual(btn.getAttribute('data-busy-by'), null, 'busy attribute cleared');
+  assert.strictEqual(btn.querySelector('[data-ladder-label]').getAttribute('data-ladder-label'), 'released');
+});
+
+test('upfiles: stripWall leaves a foreign alert alone', () => {
+  const html = `<div class="ab" role="alert"><p class="ab-text">Session expired, please log in.</p></div>`;
+  const { api, w } = load({ url: 'https://upfiles.com/JiBrSYb', html });
+  api.UpFiles._.stripWall();
+  assert.strictEqual(w.document.querySelectorAll('.ab[role="alert"]').length, 1, 'unrelated alert kept');
+});
+
+test('upfiles: registration matches both hosts and no lookalikes', () => {
+  const { api } = load({ url: 'https://upfiles.com/JiBrSYb' });
+  const p = api.providers.find((x) => x.id === 'upfiles');
+  assert.ok(p, 'upfiles registered');
+  assert.ok(p.match.test('upfiles.com'));
+  assert.ok(p.match.test('upfilesgo.com'));
+  assert.ok(!p.match.test('notupfiles.com'), 'not a prefix match');
+  assert.ok(!p.match.test('upfiles.com.evil.net'), 'not a suffix match');
+  assert.strictEqual(p.inPage, true, 'no resolve() by design — the file needs a real solve');
+});
+
+test('upfiles: the skip button is additive and names what it does', () => {
+  const src = SRC.slice(SRC.indexOf('const UpFiles = (() =>'), SRC.indexOf('registerProvider(UpFiles)'));
+  assert.match(src, /form\.insertAdjacentElement\('beforebegin', b\)/, 'inserted before the form, not replacing it');
+  assert.doesNotMatch(src, /replaceWith|removeChild\(form\)|form\.remove\(\)/, 'never removes the site form');
+  assert.match(src, /Skip the wait → CAPTCHA/, 'label states the captcha is not skipped');
 });

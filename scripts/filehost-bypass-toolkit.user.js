@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Filehost Bypass Toolkit
 // @namespace    https://github.com/dumbzombies/userscripts
-// @version      1.1.0
-// @description  One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Survives SPA navigation; add a host with one object.
+// @version      1.2.0
+// @description  One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Plus UpFiles: wall and countdown gone, real captcha reached immediately. Survives SPA navigation; add a host with one object.
 // @author       datamine
 // @match        https://liteapks.com/*
 // @match        https://zdrive.to/*
@@ -11,8 +11,11 @@
 // @match        https://www.apkcube.com/*
 // @match        https://uploadrar.com/*
 // @match        https://www.uploadrar.com/*
+// @match        https://upfiles.com/*
+// @match        https://upfilesgo.com/*
 // @run-at       document-start
 // @grant        none
+// @noframes
 // @noframes
 // @downloadURL  https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js
 // @updateURL    https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js
@@ -1148,6 +1151,248 @@
   })();
 
   /* ==========================================================================
+   * Provider: upfiles.com / upfilesgo.com
+   * ==========================================================================
+   * MEASURED against a real gate page we uploaded ourselves (30-byte probe,
+   * /JiBrSYb) because the site 404s any id you invent:
+   *
+   *   the wall    The gate page ships the ad-blocker wall inside
+   *               `<template data-ladder-wall>` and the free button starts
+   *               `disabled data-busy-by="centratag" data-wait-for="ladder
+   *               centratag"`. Only the obfuscated file-gate-*.js (a
+   *               javascript-obfuscator build: 9.9 KB, 86 string-table entries)
+   *               promotes that template. Strip the template and the page is
+   *               intact with the wall inert — the wall is client-side theatre.
+   *
+   *   step 1      POST <origin>/<id>  _token + download_type=free
+   *               -> ~160 ms, and the response carries a NEW form whose action
+   *               is /file/countdown/<id>, plus [data-captcha][data-sitekey]
+   *               (sitekey 0x4AAAAAACOs2qXUfX8e7LFB, read off the page) and
+   *               data-countdown on the submit. No timer on the request: the
+   *               wait is a DOM countdown, so asking for step 2 early is fine.
+   *
+   *   step 2      POST /file/countdown/<id> with only _token
+   *               -> 302 -> upfiles.com/<id> -> upfilesgo.com/<id>?cda_token=…
+   *                  -> 200 gate page again, NO download link.
+   *               MEASURED with no token, an empty token, a garbage token and a
+   *               well-formed Cloudflare-shaped token: all four land on the same
+   *               re-gated page. The verdict is checked server-side and a bad one
+   *               is indistinguishable from none, so this provider does NOT skip
+   *               it. It removes the wall, the click trap and the countdown, and
+   *               renders the real challenge immediately — the only wait left is
+   *               the human one.
+   *
+   * autoStep is off by default: submitting step 1 advances server state, so it
+   * stays an explicit press unless the user opts in. The captcha itself is left
+   * to the site's own code — see the block above advanceNow() for why rendering
+   * it ourselves is actively worse.
+   */
+
+  const UpFiles = (() => {
+    const CFG = {
+      killWall: true,
+      hideAds: true,
+      autoStep: false,
+      giveUpMs: 15000,
+    };
+
+    const WALL_TEXT = /turn off your ad blocker|Private DNS|VPN/i;
+
+    /** Step 2's form, found by its action — ids drift between steps. */
+    function captchaForm(doc) {
+      doc = doc || document;
+      for (const f of doc.querySelectorAll('form')) {
+        if (/\/file\/countdown\//.test(f.getAttribute('action') || '')) return f;
+      }
+      return doc.getElementById('file-captcha') || null;
+    }
+
+    /** Step 1's form, found by the field it must carry. */
+    function freeForm(doc) {
+      doc = doc || document;
+      for (const f of doc.querySelectorAll('form')) {
+        const t = f.querySelector('input[name="download_type"]');
+        if (t && t.value === 'free') return f;
+      }
+      return null;
+    }
+
+    function turnstileTarget(doc) {
+      doc = doc || document;
+      const el = doc.querySelector('.cf-turnstile[data-sitekey], [data-captcha][data-sitekey]');
+      return el ? { el, sitekey: el.getAttribute('data-sitekey') } : null;
+    }
+
+    function isDownloadPage(doc) {
+      doc = doc || document;
+      return !!(doc.querySelector('[data-ladder]') || freeForm(doc) || captchaForm(doc));
+    }
+
+    function fileId() {
+      const m = location.pathname.match(/^\/([A-Za-z0-9]{6,12})\/?$/);
+      return m ? m[1] : null;
+    }
+
+    function submitForm(form) {
+      const b = form.querySelector('button[type="submit"], input[type="submit"]');
+      if (b && typeof form.requestSubmit === 'function') { form.requestSubmit(b); return true; }
+      if (typeof form.submit === 'function') { form.submit(); return true; }
+      return false;
+    }
+
+    /* ---- wall + ads ------------------------------------------------------ */
+
+    function stripWall() {
+      if (!CFG.killWall) return 0;
+      let n = 0;
+      for (const t of document.querySelectorAll('template[data-ladder-wall]')) { t.remove(); n++; }
+      for (const a of document.querySelectorAll('.ab[role="alert"]')) {
+        if (WALL_TEXT.test(a.textContent || '')) { a.remove(); n++; }
+      }
+      for (const r of document.querySelectorAll('[data-allows-adblock="0"]')) {
+        r.setAttribute('data-allows-adblock', '1');
+        n++;
+      }
+      // Release the free button: the site keeps it disabled until its own ladder
+      // reports success — and the ladder is what we just removed.
+      const btn = document.getElementById('link-button-free');
+      if (btn && btn.disabled) {
+        btn.disabled = false;
+        btn.removeAttribute('disabled');
+        btn.removeAttribute('data-busy-by');
+        btn.removeAttribute('data-wait-for');
+        const span = btn.querySelector('[data-ladder-label]');
+        if (span) span.setAttribute('data-ladder-label', 'released');
+        n++;
+      }
+      return n;
+    }
+
+    function hideAds() {
+      if (!CFG.hideAds) return;
+      for (const el of document.querySelectorAll('[data-centratag-tag]')) el.style.display = 'none';
+    }
+
+    function advanceNow(reason) {
+      const form = freeForm();
+      if (!form) return false;
+      const tok = form.querySelector('input[name="_token"]');
+      if (!tok || !tok.value) return false;
+      log('upfiles: advancing to the captcha step (' + reason + ')');
+      return submitForm(form);
+    }
+
+    /** If the site is slow to boot, nudge nothing — but say so once. */
+    function noteIfCaptchaMissing() {
+      if (document.querySelector('[data-captcha]')) return;
+      if (document.getElementById('fbt-upfiles-note')) return;
+      const host = document.querySelector('form[action*="/file/countdown/"]');
+      if (!host) return;
+      const n = document.createElement('p');
+      n.id = 'fbt-upfiles-note';
+      n.textContent = 'Waiting for the site to start its captcha…';
+      n.style.cssText = 'margin:8px 0;font:500 13px system-ui;opacity:.75';
+      host.insertAdjacentElement('beforebegin', n);
+    }
+
+    /* ---- step 1 -> step 2 ------------------------------------------------ */
+
+    /** Additive skip button — nothing fires behind the user's back. */
+    function offerButton() {
+      if (document.getElementById('fbt-upfiles-btn')) return false;
+      const form = freeForm();
+      if (!form) return false;
+      const b = document.createElement('button');
+      b.id = 'fbt-upfiles-btn';
+      b.type = 'button';
+      b.textContent = 'Skip the wait → CAPTCHA';
+      b.style.cssText = 'margin:8px 0;padding:9px 16px;border-radius:8px;border:0;' +
+        'background:#0b7a4b;color:#fff;font:600 14px system-ui;cursor:pointer';
+      b.addEventListener('click', (e) => {
+        e.preventDefault();
+        advanceNow('button');
+      }, true);
+      form.insertAdjacentElement('beforebegin', b);
+      log('upfiles: skip button planted');
+      return true;
+    }
+
+    /* ---- main pass ------------------------------------------------------- */
+
+    let stopped = false;
+    let firstSeen = 0;
+
+    function pass() {
+      if (stopped) return false;
+      const walled = stripWall();
+      hideAds();
+      if (walled) log('upfiles: stripped ' + walled + ' wall node(s)');
+
+      if (!isDownloadPage()) return false;
+
+      if (captchaForm()) {                       // step 2 — the real gate
+        noteIfCaptchaMissing();
+        return true;
+      }
+      if (CFG.autoStep && advanceNow('autoStep')) return true;
+      offerButton();
+      if (!firstSeen) firstSeen = Date.now();
+      if (Date.now() - firstSeen > CFG.giveUpMs) {
+        stopped = true;
+        log('upfiles: gave up waiting for a form');
+      }
+      return true;
+    }
+
+    return {
+      id: 'upfiles',
+      name: 'UpFiles',
+      match: /(^|\.)upfiles(go)?\.com$/,
+
+      /**
+       * No url to mint: the file only appears after a real Turnstile solve, so
+       * there is no resolve() to hand the driver. Works in-page instead.
+       */
+      inPage: true,
+
+      start() {
+        // document-start: kill the wall before file-gate promotes it. The site's
+        // click trap is capture-phase on the ladder root, and the ladder is the
+        // template — removing it is how we win instead of racing handlers.
+        if (!fileId()) return;
+        const boot = () => { stripWall(); hideAds(); };
+        if (document.body) boot();
+        else document.addEventListener('DOMContentLoaded', boot, { once: true });
+      },
+
+      ready() {
+        if (!fileId()) return false;
+        pass();
+        let ticks = 0;
+        const obs = new MutationObserver(() => {
+          if (pass() || ++ticks > 600) obs.disconnect();
+        });
+        obs.observe(document.documentElement, { childList: true, subtree: true });
+        setTimeout(() => obs.disconnect(), 30000);
+        return true;
+      },
+
+      /**
+       * upfiles <-> upfilesgo changes origin on step 1 and again on step 2, so
+       * the page can flip hosts mid-flow. Re-run the pass; every step inside it
+       * is id-guarded or idempotent.
+       */
+      onNavigate() {
+        stopped = false;
+        firstSeen = 0;
+        pass();
+      },
+
+      _: { captchaForm, freeForm, turnstileTarget, isDownloadPage, stripWall, advanceNow },
+    };
+  })();
+
+  /* ==========================================================================
    * Registry — add new hosts here (see docs/ADD_A_HOST.md for the template)
    * ========================================================================== */
 
@@ -1155,6 +1400,7 @@
   registerProvider(ZincDrive);
   registerProvider(ApkCube);
   registerProvider(UploadRar);
+  registerProvider(UpFiles);
 
   /* ==========================================================================
    * Wiring
@@ -1165,7 +1411,7 @@
   // Expose the registry before any early return, so a host that is matched by
   // the header but not by a provider (or a future host added to @match only)
   // is debuggable from the console instead of looking like a dead script.
-  window.fbt = { providers: PROVIDERS, active: ACTIVE, ctx, LiteApks, ZincDrive, ApkCube, UploadRar };
+  window.fbt = { providers: PROVIDERS, active: ACTIVE, ctx, LiteApks, ZincDrive, ApkCube, UploadRar, UpFiles };
 
   if (!ACTIVE.length) { log('no provider for', location.hostname); return; }
   log('active:', ACTIVE.map((p) => p.id).join(', '), 'at', location.href);
