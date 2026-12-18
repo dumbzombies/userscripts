@@ -3,8 +3,8 @@
   "scripts": [
     {
       "name": "Filehost Bypass Toolkit",
-      "version": "1.0.0",
-      "description": "One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Add a new host by pushing one object into PROVIDERS.",
+      "version": "1.1.0",
+      "description": "One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Survives SPA navigation; add a host with one object.",
       "author": "datamine",
       "namespace": "https://github.com/dumbzombies/userscripts",
       "match": [
@@ -24,8 +24,8 @@
       "install": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js",
       "downloadURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js",
       "updateURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js",
-      "sha256": "27ac94f9a9dd27a01e4f0d7256bca9c31d903cd1f295f2d70580133e927183e2",
-      "bytes": 44453
+      "sha256": "2122803e0c6b8d7853a97e2c44a23442db274ad2c4e984953ba3a70c8d984c82",
+      "bytes": 49175
     }
   ]
 }

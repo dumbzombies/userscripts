@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Filehost Bypass Toolkit
 // @namespace    https://github.com/dumbzombies/userscripts
-// @version      1.0.0
-// @description  One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Add a new host by pushing one object into PROVIDERS.
+// @version      1.1.0
+// @description  One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Survives SPA navigation; add a host with one object.
 // @author       datamine
 // @match        https://liteapks.com/*
 // @match        https://zdrive.to/*
@@ -719,6 +719,17 @@
       return true;
     }
 
+    /**
+     * Plant the button, then keep watching until the site's own DOM settles.
+     * Extracted so ready() and onNavigate() share one code path.
+     */
+    function arm() {
+      if (injectButton()) return false;
+      let tries = 0;
+      const iv = setInterval(() => { if (injectButton() || ++tries > 60) clearInterval(iv); }, 500);
+      return false;
+    }
+
     return {
       id: 'zincdrive',
       name: 'ZincDrive',
@@ -736,11 +747,20 @@
           if (CFG.auto) drive(resolve, 'ZincDrive link');
           return true;
         }
-        let tries = 0;
-        const tick = () => { if (injectButton() || ++tries > 60) clearInterval(iv); };
-        const iv = setInterval(tick, 500);
-        tick();
-        return false;
+        return arm();
+      },
+
+      /**
+       * The gateway scrolls into /<id>/file without a reload on the free path.
+       * Re-arm there so the planted button exists on the file page too. Auto
+       * drives are deliberately NOT fired here: navigation into /file is the
+       * site's own transition, and re-firing resolve() would double-mint a url
+       * the user did not ask for again. The cached one is used on click.
+       */
+      onNavigate() {
+        if (!idFromPath()) return;
+        if (/\/file\/?$/.test(location.pathname)) return;
+        arm();
       },
     };
   })();
@@ -765,6 +785,29 @@
     function packageName() {
       const m = location.pathname.match(/\/[^/]+\/([A-Za-z][\w.]*\.[\w.]+)\/download\b/);
       return m ? m[1] : null;
+    }
+
+    /**
+     * MEASURED: the detail route /<slug>/<package> carries the same app and a
+     * "Download APK" CTA that navigates to /<slug>/<package>/download. Both
+     * routes must resolve, otherwise a button planted on the detail page (or
+     * after an SPA hop to one) is dead. Falls back to the anchor the page
+     * itself exposes when the URL has no package segment.
+     */
+    function detailRoute() {
+      const m = location.pathname.match(/\/([a-z0-9-]+)\/([A-Za-z][\w.]*\.[\w.]+)\/?$/i);
+      return m && !/\/download$/.test(location.pathname) ? { slug: m[1], pkg: m[2] } : null;
+    }
+
+    /** The package this page can actually serve, from the url or its download link. */
+    function resolvePackage() {
+      const direct = packageName();
+      if (direct) return direct;
+      const detail = detailRoute();
+      if (detail) return detail.pkg;
+      const a = document.querySelector('a[href$="/download"]');
+      const alt = a && a.getAttribute('href').match(/\/([^/]+)\/([A-Za-z][\w.]*\.[\w.]+)\/download\b/);
+      return alt ? alt[2] : null;
     }
 
     const wantedVersion = () => {
@@ -848,9 +891,9 @@
     let lastMint = null;
 
     async function resolve() {
-      const pkg = packageName();
-      if (!pkg) throw new Error('not a download page');
-      if (lastMint && Date.now() - lastMint.at < URL_TTL) return lastMint.url;
+      const pkg = resolvePackage();
+      if (!pkg) throw new Error('no package on this page');
+      if (lastMint && lastMint.pkg === pkg && Date.now() - lastMint.at < URL_TTL) return lastMint.url;
 
       const apksRes = await fetch('/api/apps/' + encodeURIComponent(pkg) + '/apks', {
         credentials: 'same-origin', headers: { ...JSON_HEADERS },
@@ -889,7 +932,7 @@
       }
       const url = payload && (payload.url || (payload.data && payload.data.url));
       if (!isHttpUrl(url)) throw new Error('mint returned no url');
-      lastMint = { url, at: Date.now() };
+      lastMint = { url, at: Date.now(), pkg };
       return url;
     }
 
@@ -954,23 +997,44 @@
       return true;
     }
 
+    /**
+     * Shared injector: bounded MutationObserver — the page hydrates a finite
+     * number of times. Extracted so both ready() and onNavigate() can arm it.
+     */
+    function arm() {
+      if (inject()) return false;
+      let ticks = 0;
+      const obs = new MutationObserver(() => {
+        if (inject() || ++ticks > 400) obs.disconnect();
+      });
+      obs.observe(document.documentElement, { childList: true, subtree: true });
+      setTimeout(() => obs.disconnect(), 30000);
+      return false;
+    }
+
     return {
       id: 'apkcube',
       name: 'APKCube',
       match: /(^|\.)apkcube\.com$/,
       resolve,
       packageName,
+      resolvePackage,
+      detailRoute,
 
       ready() {
-        if (!packageName()) return false;
-        if (inject()) return false;
-        let ticks = 0;
-        const obs = new MutationObserver(() => {
-          if (inject() || ++ticks > 400) obs.disconnect();
-        });
-        obs.observe(document.documentElement, { childList: true, subtree: true });
-        setTimeout(() => obs.disconnect(), 30000);
-        return false;
+        if (!resolvePackage()) return false;
+        return arm();
+      },
+
+      /**
+       * APKCube is Next.js: sidebar app links and the version picker route with
+       * pushState, so the document persists across a url change. Re-arm the
+       * injector for whatever page is now showing; inject() is id-guarded, and
+       * the resolver reads location at call time, so a stale button is harmless.
+       */
+      onNavigate() {
+        if (!resolvePackage()) return;
+        arm();
       },
     };
   })();
@@ -1136,4 +1200,57 @@
     ready();
   }
 
+  /* ==========================================================================
+   * SPA navigation re-arm
+   * ==========================================================================
+   * A provider's ready() only runs once per document. On a host that routes
+   * client-side (pushState / replaceState / popstate, or the hash), the URL
+   * changes with no new document and the button is never injected for the page
+   * the user is now on. This watches for that and re-runs only the providers
+   * that opted in with a per-navigation hook.
+   *
+   * Providers stay in control of idempotence: onNavigate() is called on every
+   * navigation and must be safe to call repeatedly (their inject() guards on a
+   * element id, as the existing ones do). It is NOT called for the initial
+   * document — ready() already covered that.
+   */
+
+  const NAVIGABLE = ACTIVE.filter((p) => typeof p.onNavigate === 'function');
+  if (NAVIGABLE.length) {
+    let lastHref = location.href;
+    let pending = 0;
+
+    const fire = (reason) => {
+      if (location.href === lastHref) return;
+      lastHref = location.href;
+      log('navigation (' + reason + ') ->', location.href);
+      for (const p of NAVIGABLE) {
+        try { p.onNavigate(ctx); } catch (err) { log(p.id, 'onNavigate', err); }
+      }
+    };
+
+    const schedule = (reason) => {
+      clearTimeout(pending);
+      pending = setTimeout(() => fire(reason), 120);
+    };
+
+    // pushState / replaceState
+    for (const method of ['pushState', 'replaceState']) {
+      const orig = history[method];
+      if (typeof orig !== 'function') continue;
+      history[method] = function () {
+        const r = orig.apply(this, arguments);
+        schedule(method);
+        return r;
+      };
+    }
+
+    addEventListener('popstate', () => schedule('popstate'));
+    addEventListener('hashchange', () => schedule('hashchange'));
+
+    // Coarse backstop: a host can also navigate by assigning location, which no
+    // history hook sees. One sweep on the visible-transition is cheap and covers
+    // it without a polling loop.
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) schedule('visibility'); });
+  }
 })();

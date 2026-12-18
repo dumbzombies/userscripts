@@ -15,7 +15,7 @@ self-updates from this repo, so you never reinstall by hand.
 <!-- SCRIPTS:START -->
 | Script | Version | Description | Install |
 | --- | --- | --- | --- |
-| [Filehost Bypass Toolkit](scripts/filehost-bypass-toolkit.user.js) | `1.0.0` | One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Add a new host by pushing one object into PROVIDERS. | [Install](https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js) |
+| [Filehost Bypass Toolkit](scripts/filehost-bypass-toolkit.user.js) | `1.1.0` | One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Survives SPA navigation; add a host with one object. | [Install](https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/filehost-bypass-toolkit.user.js) |
 <!-- SCRIPTS:END -->
 
 Machine-readable list: [`scripts/index.json`](scripts/index.json) (name, version, `match` patterns,

@@ -219,3 +219,94 @@ test('the script makes no requests at load time', () => {
   w.fetch = () => { calls++; throw new Error('called'); };
   assert.strictEqual(calls, 0, 'load must not fetch');
 });
+
+/* ------------------------------------------------------------------------ *
+ * SPA navigation re-arm
+ * ------------------------------------------------------------------------ */
+
+test('pushState triggers onNavigate only for providers that opt in', async () => {
+  // APKCube opts in; liteapks does not. Navigating must poke exactly one.
+  const { api, w } = load({ url: 'https://apkcube.com/toyota/com.toyota.oneapp/download' });
+  const calls = [];
+  for (const p of api.providers) {
+    p.onNavigate = (ctx) => calls.push(p.id);
+  }
+  w.history.pushState({}, '', '/snaptube/com.snaptube.premium/download');
+  await new Promise((r) => setTimeout(r, 260));   // the 120ms debounce + slack
+  assert.deepStrictEqual(calls, ['apkcube'], 'only the opted-in provider re-armed');
+});
+
+test('onNavigate fires once per distinct url, not on a no-op pushState', async () => {
+  const { api, w } = load({ url: 'https://apkcube.com/a/com.a/download' });
+  let n = 0;
+  for (const p of api.providers) p.onNavigate = () => { n++; };
+
+  w.history.pushState({}, '', '/a/com.a/download');           // same url
+  await new Promise((r) => setTimeout(r, 260));
+  assert.strictEqual(n, 0, 'no navigation, no re-arm');
+
+  w.history.pushState({}, '', '/b/com.b/download');
+  await new Promise((r) => setTimeout(r, 260));
+  assert.strictEqual(n, 1, 'url changed, re-armed once');
+
+  w.history.replaceState({}, '', '/b/com.b/download');        // same url again
+  await new Promise((r) => setTimeout(r, 260));
+  assert.strictEqual(n, 1, 'replaceState to the same url is a no-op');
+});
+
+test('providers without onNavigate are never poked by navigation', async () => {
+  const { api, w } = load({ url: 'https://liteapks.com/tiktok-2.html' });
+  let n = 0;
+  for (const p of api.providers) {
+    if (typeof p.onNavigate === 'function') p.onNavigate = () => { n++; };
+  }
+  w.history.pushState({}, '', '/spotify-2.html');
+  await new Promise((r) => setTimeout(r, 260));
+  assert.strictEqual(n, 0, 'liteapks declares no onNavigate, so nothing ran');
+});
+
+test('a provider onNavigate that throws cannot break the others', async () => {
+  const { api, w } = load({ url: 'https://apkcube.com/a/com.a/download' });
+  const seen = [];
+  const zig = api.providers.find((p) => p.id === 'zincdrive');
+  const apk = api.providers.find((p) => p.id === 'apkcube');
+  zig.onNavigate = () => { throw new Error('boom'); };
+  apk.onNavigate = () => seen.push('apkcube');
+  w.history.pushState({}, '', '/c/com.c/download');
+  await new Promise((r) => setTimeout(r, 260));
+  assert.deepStrictEqual(seen, ['apkcube'], 'the throw was swallowed and the next provider still ran');
+});
+
+test('apkcube resolves the package on both the detail and download routes', () => {
+  // MEASURED: /<slug>/<pkg> is a real route with a CTA that navigates to
+  // /<slug>/<pkg>/download. A button planted on the detail route must resolve.
+  const cases = [
+    ['https://apkcube.com/toyota/com.toyota.oneapp/download', 'com.toyota.oneapp'],
+    ['https://apkcube.com/toyota/com.toyota.oneapp', 'com.toyota.oneapp'],
+    ['https://apkcube.com/my-car-car-management/com.kineapps.mycar', 'com.kineapps.mycar'],
+    ['https://apkcube.com/category/tools', null],
+    ['https://apkcube.com/', null],
+  ];
+  for (const [url, pkg] of cases) {
+    const { api } = load({ url });
+    assert.strictEqual(api.ApkCube.resolvePackage(), pkg, url);
+  }
+});
+
+test('apkcube detailRoute does not fire on the download route', () => {
+  const { api } = load({ url: 'https://apkcube.com/toyota/com.toyota.oneapp/download' });
+  assert.strictEqual(api.ApkCube.detailRoute(), null, '/download is not a detail route');
+  const d = load({ url: 'https://apkcube.com/toyota/com.toyota.oneapp' }).api;
+  const route = d.ApkCube.detailRoute();
+  assert.ok(route, 'detail route detected');
+  assert.strictEqual(route.pkg, 'com.toyota.oneapp');
+  assert.strictEqual(route.slug, 'toyota');
+});
+
+test('the mint cache is keyed by package, so an SPA hop cannot reuse the old app', () => {
+  // Regression: lastMint was url-only, so navigating to another app could hand
+  // back the previous package's signed url for ~10 minutes.
+  const src = SRC.slice(SRC.indexOf('let lastMint'), SRC.indexOf('const CTA ='));
+  assert.match(src, /lastMint\.pkg === pkg/, 'cache validates the package');
+  assert.match(src, /lastMint = \{ url, at: Date\.now\(\), pkg \}/, 'cache stores the package');
+});

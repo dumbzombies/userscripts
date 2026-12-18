@@ -90,6 +90,7 @@ registerProvider(NewHost);
 | `start()` | no | document-start; `document.body` may be `null` |
 | `ready()` | no | DOM ready; return `true` when handled |
 | `click(e)` | no | capture phase; return `true` to consume |
+| `onNavigate()` | no | fires on pushState/replaceState/popstate/hashchange when the URL changed; must be idempotent |
 
 ## Rules that keep the file honest
 
@@ -108,6 +109,17 @@ registerProvider(NewHost);
   message in the toast, and a vague failure is what makes users report "it doesn't work".
 - **One provider per host family.** `*.zincdrive.com` and `zdrive.to` share a provider
   because they share a session; two providers fighting over one cookie jar is a bug.
+- **Declare `onNavigate()` if the site routes client-side**, and make it idempotent.
+  `ready()` runs once per document; a Next.js or pushState host keeps the document across
+  URL changes, so without `onNavigate()` the button is never planted for the page the user
+  is now on. Guard the injector on an element id (all the existing ones do) and let the
+  resolver read `location` at call time.
+- **Never key a cache on the url alone.** APKCube's mint cache briefly stored only the url,
+  so an SPA hop to a different app could hand back the previous app's signed link. Key
+  every cache on the identity of the thing being fetched, not the page you were on.
+- **Resolve the subject, not the route.** A package can live on `/<slug>/<pkg>` and
+  `/<slug>/<pkg>/download`; match what the API needs, not the URL shape you happened to
+  load first.
 
 ## 4. Prove it
 
