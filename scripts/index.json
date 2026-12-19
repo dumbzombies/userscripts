@@ -1,6 +1,27 @@
 {
-  "count": 3,
+  "count": 4,
   "scripts": [
+    {
+      "name": "Adaption key minter (session / one click)",
+      "version": "2.0.0",
+      "description": "Mints an Adaption API key with the adaptionlabs.ai session, grabs the org ID, verifies the key against the API, and copies it. Floating button opens the key manager: credits, org id, key list, delete.",
+      "author": "",
+      "namespace": "local.hermes.adaption",
+      "match": [
+        "https://adaptionlabs.ai/app/*",
+        "https://adaptionlabs.ai/*"
+      ],
+      "grant": [
+        "none"
+      ],
+      "require": [],
+      "file": "adaption-key-minter.user.js",
+      "install": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/adaption-key-minter.user.js",
+      "downloadURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/adaption-key-minter.user.js",
+      "updateURL": "https://raw.githubusercontent.com/dumbzombies/userscripts/main/scripts/adaption-key-minter.user.js",
+      "sha256": "6843bd1d1186690f9905e974140218509aac2b07603db6e7d11a800d5285be94",
+      "bytes": 37306
+    },
     {
       "name": "CF Workers AI key minter (key manager)",
       "version": "11.1.0",
