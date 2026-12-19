@@ -105,3 +105,40 @@ Bug found and fixed: `window.open` from the unlock timer is popup-blocked. Measu
 `window.open()` returned `null` and no popup opened. Delivery is now a click (a real
 gesture), which Chrome permits; the destination is a real link in the bar and on the CTA.
 
+## CloudFam: the preload "Secure Download Verification" gate
+
+`https://cloudfam.io/preload.php?slug=…&token=…`. Measured with an adblocker simulated the
+way a filter list acts (ad-network hosts aborted `ERR_BLOCKED_BY_CLIENT`, bait nodes
+collapsed cosmetically):
+
+| state | verdict |
+|---|---|
+| with adblocker, no userscript | `state-blocked`, `adblockTriggered=true`, source `in_house_fallback`, reason `ad-networks-blocked` |
+| with adblocker, toolkit installed | `state-blocked`, and the page walks its own clean route to its own next url |
+| genuinely clean browser (no adblock at all) | `state-clean` |
+
+The gate has three layers: an external AntiAdBlock Core script
+(`assets/px/s/<id>.js`, fallback `antiadblockcore.com`), an in-house watchdog that starts at
+8 s if that script says nothing, and a 10 s fail-safe that proceeds clean. The watchdog is
+what fires under a real block list. Its verdict is a tally: `checkTally` reads
+`results[name] === false` and early-returns `if (decided)`.
+
+**What the provider does.** It answers the page's own probe callback
+(`window.AABC_ON_DETECT` / `externalAabcResult`) and restores the geometry the page measures
+on its own bait nodes, so the page's own tally resolves clean and it takes its own clean
+branch. It does not fake ad requests, inject ad scripts, or hide anything from a filter list.
+
+**What it does not do, stated plainly.** `/redirection0.php` 302s straight back to
+`/preload.php`, and `/download_handler.php` → `/<slug>` does the same. A genuinely clean
+browser hits the identical loop, so this is a **server-side session gate, not an adblock
+penalty** — no client-side bypass reaches the file. The false wall is removed; the real gate
+stands.
+
+## UpFiles `/EBDgivZn`: no adblock gate exists
+
+Checked rather than assumed. The page carries `data-allows-adblock="0"` on its ladder root,
+which reads like a block, but it is a static ceiling, not a live verdict. The detector the
+ladder consults is `window.vhit.detectAdblock()`, and it returns `false` **both** with ad
+hosts blocked and with everything allowed. There is nothing to defeat here; the existing
+UpFiles provider already handles the page's real gate (countdown and Turnstile).
+

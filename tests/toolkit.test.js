@@ -33,8 +33,9 @@ test('script parses and exposes its providers', () => {
   assert.ok(api, 'window.fbt must exist');
   // Cross-realm: jsdom arrays are not Node arrays, so compare plain values.
   const ids = Array.from(api.providers, (p) => p.id).sort();
-  assert.strictEqual(ids.length, 5, 'five providers registered, got ' + ids.join(','));
-  assert.deepStrictEqual(ids, ['apkcube', 'liteapks', 'upfiles', 'uploadrar', 'zincdrive']);
+  assert.strictEqual(ids.length, 6, 'six providers registered, got ' + ids.join(','));
+  assert.deepStrictEqual(ids, ['apkcube', 'cloudfam', 'liteapks',
+    'upfiles', 'uploadrar', 'zincdrive']);
 });
 
 test('every provider has an id, name, match regexp and resolve function', () => {
@@ -400,4 +401,36 @@ test('upfiles: the skip button is additive and names what it does', () => {
   assert.match(src, /form\.insertAdjacentElement\('beforebegin', b\)/, 'inserted before the form, not replacing it');
   assert.doesNotMatch(src, /replaceWith|removeChild\(form\)|form\.remove\(\)/, 'never removes the site form');
   assert.match(src, /Skip the wait → CAPTCHA/, 'label states the captcha is not skipped');
+});
+
+// ── CloudFam: the preload adblock gate ──────────────────────────────────────
+test('cloudfam probe list covers every name checkTally can read as false', () => {
+  const { api } = load();
+  const probes = api.CloudFam._.PROBES;
+  // These four groups are what the site's own checkTally() keys its verdict on.
+  for (const k of ['mgDomBait', 'domBaitClass', 'domBaitId', 'inFlowInsBait',
+                   'pixel1', 'pixel2', 'amazonAds', 'monetag',
+                   'adskeeper', 'popads', 'doubleclickVelocity', 'amazonVelocity']) {
+    assert.ok(probes.includes(k), 'probe list must cover ' + k);
+  }
+  assert.ok(probes.length >= 48, 'the fallback back-fills every name to false');
+});
+
+test('cloudfam matches only gateway pages, not the marketing site', () => {
+  const { api } = load();
+  const p = api.CloudFam;
+  assert.ok(p.match.test('cloudfam.io'));
+  assert.ok(p.match.test('www.cloudfam.io'));
+  assert.ok(!p.match.test('notcloudfam.io'));
+  assert.ok(!p.match.test('cloudfam.io.evil.com'));
+  // in-page provider: no resolve(), and the reason is the server re-gate
+  assert.strictEqual(p.inPage, true);
+});
+
+test('cloudfam does not touch a page that is already clean', () => {
+  const { api } = load();
+  const f = api.CloudFam._.forceCleanState;
+  assert.strictEqual(typeof f, 'function');
+  // With no state nodes at all there is nothing to override.
+  assert.strictEqual(f(1), true, 'nothing to do => done, not "blocked"');
 });

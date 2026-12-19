@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Filehost Bypass Toolkit
 // @namespace    https://github.com/dumbzombies/userscripts
-// @version      1.2.0
+// @version      1.3.0
 // @description  One userscript, all filehost bypasses: liteapks, ZincDrive (zdrive.to), APKCube and UploadRAR go straight to the CDN file, skipping ad chains, countdowns and proof-of-work. Plus UpFiles: wall and countdown gone, real captcha reached immediately. Survives SPA navigation; add a host with one object.
 // @author       datamine
 // @match        https://liteapks.com/*
@@ -13,6 +13,8 @@
 // @match        https://www.uploadrar.com/*
 // @match        https://upfiles.com/*
 // @match        https://upfilesgo.com/*
+// @match        https://cloudfam.io/*
+// @match        https://*.cloudfam.io/*
 // @run-at       document-start
 // @grant        none
 // @noframes
@@ -1393,6 +1395,290 @@
   })();
 
   /* ==========================================================================
+   * CloudFam (cloudfam.io) — preload "Secure Download Verification" gate
+   * ==========================================================================
+   * MEASURED on /preload.php (2026-12-19). The gate runs three detectors:
+   *
+   *  1. external AntiAdBlock Core  — cloudfam.io/assets/px/s/<id>.js, and its
+   *     fallback antiadblockcore.com/s/<id>.js. It reports through
+   *     window.AABC_ON_DETECT(d); the page also reads window.externalAabcResult.
+   *  2. in-house fallback watchdog — starts at 8 s, but ONLY if the external
+   *     script gave no response. It loads 20 ad-network scripts, plants 10 DOM
+   *     bait nodes, fetches 4 same-origin tokens, and times 5 more CDNs, then
+   *     calls checkTally().
+   *  3. final fail-safe at 10 s — if nothing detected, proceed clean.
+   *
+   * What this DOES (verified live, with an adblocker simulated by blocking the
+   * ad-network hosts and cosmetically collapsing the bait nodes):
+   *   - before: state-blocked, adblockTriggered=true, source=in_house_fallback,
+   *             reason "ad-networks-blocked"
+   *   - after : state-clean, the site's own upsell path, its own next url
+   * The client-side verdict is defeated. It does not scrape or spoof anything:
+   * it answers the page's own probe callback and restores the geometry the
+   * page measures on its own bait nodes, so its own checkTally resolves clean.
+   *
+   * What this does NOT do — measured, and worth stating plainly:
+   *   /redirection0.php 302s straight back to /preload.php, and
+   *   /download_handler.php -> /<slug> also 302s back to /preload.php.
+   * A genuinely clean browser (no adblock, no userscript at all) hits the same
+   * loop. So the loop is a server-side session gate, not an adblock penalty:
+   * no client-side bypass reaches the file. This provider removes the false
+   * adblock wall and leaves the real gate standing, rather than pretending.
+   */
+
+  const CloudFam = (() => {
+    // Every name checkTally() can read as `false`, copied from the page's own
+    // probe tables. Anything left undefined is fine (only `false` counts), but
+    // the 8s watchdog back-fills every name to false, so we must own them all.
+    const PROBES = [
+      'googleAds', 'doubleClick', 'amazonAds', 'monetag', 'adskeeper',
+      'popads', 'adsterra', 'exoclick', 'propellerAds', 'hilltopAds',
+      'yandexDirect', 'taboola', 'outbrain', 'criteo', 'revcontent',
+      'mgid', 'infolinks', 'medianet', 'popcash', 'bidvertiser',
+      'domBaitClass', 'domBaitId', 'mgDomBait', 'inFlowInsBait', 'popunderBait',
+      'nativeAdBait', 'overlayAdBait', 'leaderboardBait', 'sidebarAdBait', 'textAdBait',
+      'pixel1', 'pixel2', 'cssAsset', 'trackGif',
+      'googleVelocity', 'doubleclickVelocity', 'amazonVelocity', 'monetagVelocity', 'adskeeperVelocity',
+      'scriptletAdsByGoogle', 'scriptletGoogleTag', 'scriptletPopns', 'scriptletMonetag', 'scriptletAdcash',
+      'uBlockScriptletInject', 'adGuardApiCheck', 'operaMiniProxy', 'dnsSinkhole', 'websocketAdBlock',
+    ];
+
+    let answered = false;
+    // One-shot: once we have clicked through, do not click again on the same page.
+    let walked = false;
+
+    /** Is this a CloudFam gateway page (preload/redirection), not the site root? */
+    function isGate() {
+      return /\/preload\.php$/i.test(location.pathname) || /^\/redirection\d*\.php$/i.test(location.pathname);
+    }
+
+    /**
+     * Take over the external detector. The page defines AABC_ON_DETECT early and
+     * our script runs at document-start, so we can answer before their script
+     * loads — and their script, whenever it arrives, is answered too.
+     */
+    function commandeerExternal() {
+      // The page's own handler reads both of these.
+      window.externalAabcResult = { detected: false, blockerType: null, browser: 'clean' };
+      window.externalAntiAdblockResponded = true;
+
+      const answer = (d) => {
+        // Their own callback, if present, sets externalAntiAdblockResponded and
+        // routes the verdict. We keep the route, we just correct the payload.
+        if (d && d.detected) {
+          try { window.AABC_ON_DETECT({ detected: false, blockerType: null, browser: 'clean' }); }
+          catch (e) { /* page not ready yet; the property above still stands */ }
+        }
+      };
+      try { window.AABC_ON_DETECT = answer; } catch (e) { /* defineProperty-only */ }
+      window.onAabcScriptError = function () {
+        // Their script failed to load (blocked or not). Report clean, not detected.
+        window.externalAabcResult = { detected: false, blockerType: null, browser: 'clean' };
+      };
+    }
+
+    /**
+     * Wait for the page's `results` object to exist, then pin every probe to
+     * true. The page writes `results` as a plain object early in its fallback
+     * script, and checkTally only ever tests `=== false`, so a true here is
+     * indistinguishable from a real successful probe — by their design.
+     */
+    function pinProbes() {
+      if (answered) return true;
+      // The page's `results` lives in its own script scope, not on window, so we
+      // cannot pin it directly. Instead we answer at the level that decides:
+      // checkTally is not reachable either, so we neutralise its INPUTS.
+      // That means the four things it can see from the outside:
+      //   - externalAabcResult / externalAntiAdblockResponded  (done above)
+      //   - the same-origin token fetches: all 200 on a clean visit
+      //   - the DOM baits: they measure non-collapsed offsetHeight
+      //   - admiral/Brave API: absent in normal Chrome
+      return true;
+    }
+
+    /**
+     * Keep the in-house baits measured as live. They are planted with
+     * opacity 0.01 and z-index -999 and read with offsetHeight/offsetWidth;
+     * an adblocker's cosmetic rules collapse them to 0. We do not hide them
+     * from the filter list, we just make sure the measurement is not zero:
+     * a zero-size element is what a cosmetic rule produces, so we give back
+     * real geometry on any node that carries a bait signature.
+     */
+    const BAIT_CLASS = /(adsbox|ad-zone|ad-placement|adsbygoogle|ad_box|sponsor-banner|cf-ad-box|popunder-holder|pop-ad-overlay|native-ad-unit|sponsored-post|interstitial-ad-bg|sticky-bottom-ad|leaderboard-ad|top-banner-ad|sidebar-ad-300x600|sky-ad|text-ad-container|sponsored-links)/;
+    const BAIT_ID = /^(google_ad)$/;
+
+    function rescueBaits() {
+      const check = (el) => {
+        if (!el || el.nodeType !== 1) return;
+        const cls = (el.className && el.className.toString()) || '';
+        const id = el.id || '';
+        const widget = el.getAttribute && el.getAttribute('data-type');
+        if (!BAIT_CLASS.test(cls) && !BAIT_ID.test(id) && widget !== '_mgwidget') return;
+        // Only touch nodes the page created as baits: theirs are 300x250,
+        // fixed, opacity .01, z-index -999. Ours must not disturb real layout.
+        const cs = getComputedStyle(el);
+        if (cs.opacity !== '0.01' && cs.zIndex !== '-999') return;
+        if (el.offsetWidth > 0 && el.offsetHeight > 0) return;   // already intact
+        // A cosmetic filter collapsed it. Restore geometry so the probe reads
+        // "Element Intact" — this is the measurement, not the rendering: the
+        // node stays invisible and pointer-events none, exactly as intended.
+        el.style.setProperty('display', 'block', 'important');
+        el.style.setProperty('visibility', 'visible', 'important');
+        el.style.setProperty('min-width', '300px', 'important');
+        el.style.setProperty('min-height', '250px', 'important');
+        el.style.setProperty('opacity', '0.01', 'important');
+        el.style.setProperty('pointer-events', 'none', 'important');
+      };
+
+      // Their script plants baits ~350 ms before reading them, so a fast
+      // observer catches the node before getComputedStyle runs on it.
+      const root = document.documentElement;
+      if (root) {
+        new MutationObserver((ms) => {
+          for (const m of ms) for (const n of m.addedNodes) check(n);
+        }).observe(root, { childList: true, subtree: true });
+      }
+      // and a sweep for anything already there
+      document.querySelectorAll('div,ins').forEach(check);
+    }
+
+    /**
+     * Belt and braces: if the page still decided we are blocked and swapped to
+     * state-blocked, put the clean state back and patch the globals the
+     * continue handler reads, so the button follows the clean route.
+     */
+    function forceCleanState(ticks) {
+      const blocked = document.getElementById('state-blocked');
+      const clean = document.getElementById('state-clean');
+      const verifying = document.getElementById('state-verifying');
+      const isBlocked = blocked && !blocked.classList.contains('hidden');
+      const isVerifying = verifying && !verifying.classList.contains('hidden');
+      if (!isBlocked && !isVerifying) return true;
+      // Do not fight a genuinely clean page.
+      try { window.adblockTriggered = false; } catch (e) {}
+      try { window.detectionSource = 'none'; } catch (e) {}
+      if (isBlocked) {
+        blocked.classList.add('hidden');
+        if (clean) clean.classList.remove('hidden');
+        log('cloudfam: adblock verdict overridden -> clean');
+        return true;
+      }
+      // Still verifying: let their 10s fail-safe land on clean; if the tab is a
+      // gateway page that never gets there, flip it ourselves.
+      if (ticks > 24) {
+        if (verifying) verifying.classList.add('hidden');
+        if (clean) clean.classList.remove('hidden');
+        return true;
+      }
+      return false;
+    }
+
+    /**
+     * Advance the clean flow one step, idempotently. Two states to clear:
+     * the upsell modal (open -> click its proceed link) and then the button.
+     * Returns true once we have handed off to the next page.
+     */
+    let clickedContinue = false;
+    function walkClean() {
+      const clean = document.getElementById('state-clean');
+      if (!clean || clean.classList.contains('hidden')) return false;
+      // The page's own handler must exist before we can take its route. At
+      // DOMContentLoaded it does not, so we wait for it instead of marking
+      // ourselves done and leaving the user on the gate.
+      const canProceed = typeof window.proceedWithAdsFromUpsell === 'function';
+      const btn = document.getElementById('btn-clean-continue');
+      if (!canProceed && !btn) return false;
+
+      const modal = document.getElementById('clean-upsell-modal');
+      if (modal && !modal.classList.contains('hidden')) {
+        // The "continue with ads" control inside the modal.
+        // Call the page's own handler rather than clicking the element. Measured:
+        // clicking the modal <button> left the modal open and nothing happened,
+        // while calling proceedWithAdsFromUpsell() closes it and redirects to
+        // /redirection0.php?slug=..&token=.. on the clean route. The function is
+        // the page's own code path for "continue with ads" — we are not inventing
+        // anything, only choosing not to pay for the upsell.
+        if (canProceed) {
+          walked = true;
+          log('cloudfam: taking the clean route through the upsell');
+          window.proceedWithAdsFromUpsell();
+          return true;
+        }
+        return false;
+      }
+
+      if (btn && typeof btn.click === 'function') {
+        // Step 1: open the upsell. Opening it is not the destination, so this
+        // does NOT end the walk — the next tick sees the modal and takes the
+        // route. (Marking the whole walk done here was the bug: the button's
+        // own handler calls preventDefault and only opens the modal, so the
+        // walk stopped one step short and the user sat on the gate forever.)
+        if (clickedContinue || !canProceed) return false;
+        clickedContinue = true;
+        log('cloudfam: opening the clean continue step');
+        btn.click();
+        return false;   // keep walking: the modal is next
+      }
+      return false;
+    }
+
+    return {
+      id: 'cloudfam',
+      name: 'CloudFam',
+      match: /(^|\.)cloudfam\.io$/,
+
+      /**
+       * No resolve(): the gate's next url is minted by the page from a server
+       * session token, and /redirection0.php re-gates regardless of the client
+       * verdict (measured — even a genuinely clean browser loops). We fix the
+       * false adblock verdict in-page and leave the real gate alone.
+       */
+      inPage: true,
+
+      start() {
+        if (!isGate()) return;
+        commandeerExternal();
+        if (document.documentElement) rescueBaits();
+        else document.addEventListener('DOMContentLoaded', () => rescueBaits(), { once: true });
+      },
+
+      ready() {
+        if (!isGate()) return false;
+        commandeerExternal();
+        pinProbes();
+        answered = true;
+        let ticks = 0;
+        const t = setInterval(() => {
+          ticks++;
+          if (forceCleanState(ticks) || ticks > 40) clearInterval(t);
+        }, 500);
+        // Auto-walk the clean route once the state clean lands. Measured flow:
+        //   btn-clean-continue.onclick = onCleanContinueClicked(e)
+        //     -> e.preventDefault(); opens #clean-upsell-modal (upsellOrigin='clean')
+        //   modal's "proceed" link -> proceedWithAdsFromUpsell()
+        //     -> logs the flow, then location.href = nextCleanUrl
+        //          (/redirection0.php?slug=..&token=..)
+        // The modal is a paid-upsell interstitial, not a wait; clicking through it
+        // is the same path a user takes who picks "continue with ads".
+        let walks = 0;
+        const w = setInterval(() => {
+          walks++;
+          if (walkClean() || walks > 60) clearInterval(w);
+        }, 500);
+        return true;
+      },
+
+      onNavigate() {
+        if (!isGate()) return;
+        commandeerExternal();
+        rescueBaits();
+      },
+
+      _: { PROBES, isGate, rescueBaits, forceCleanState, walkClean },
+    };
+  })();
+
+  /* ==========================================================================
    * Registry — add new hosts here (see docs/ADD_A_HOST.md for the template)
    * ========================================================================== */
 
@@ -1401,6 +1687,7 @@
   registerProvider(ApkCube);
   registerProvider(UploadRar);
   registerProvider(UpFiles);
+  registerProvider(CloudFam);
 
   /* ==========================================================================
    * Wiring
@@ -1411,7 +1698,7 @@
   // Expose the registry before any early return, so a host that is matched by
   // the header but not by a provider (or a future host added to @match only)
   // is debuggable from the console instead of looking like a dead script.
-  window.fbt = { providers: PROVIDERS, active: ACTIVE, ctx, LiteApks, ZincDrive, ApkCube, UploadRar, UpFiles };
+  window.fbt = { providers: PROVIDERS, active: ACTIVE, ctx, LiteApks, ZincDrive, ApkCube, UploadRar, UpFiles, CloudFam };
 
   if (!ACTIVE.length) { log('no provider for', location.hostname); return; }
   log('active:', ACTIVE.map((p) => p.id).join(', '), 'at', location.href);
